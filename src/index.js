@@ -10,12 +10,14 @@
  *
  * The admin UI is ONE self-contained HTML page embedded below — no static
  * files, no external assets, so there is no static-file allowlist to keep
- * in sync. It has three tabs: stock management (built-in + admin-added
+ * in sync. It has four tabs: stock management (built-in + admin-added
  * products, with a + form for new products), the quote calculator
- * (client cards with chosen services/products and totals), and price
+ * (client cards with chosen services/products and totals), price
  * editing for services AND products (overrides + optional sale prices;
  * the shop picks service prices up via GET /api/prices; the discount %
- * is computed from the two prices).
+ * is computed from the two prices), and visitor statistics (hashed IPs,
+ * visit counts, pages viewed, totals) with admin-only notes on quotes,
+ * products and visitors. Notes never leave the admin panel.
  *
  * Stock semantics: a missing row, or a NULL value, means "unset" — the
  * shop shows no stock line for that product. stock = 0 means "out of
@@ -379,6 +381,51 @@ async function ensureSchema(env) {
   } catch (e) {
     console.error('ensureSchema v6 error:', e && e.message ? e.message : e);
   }
+  // v8: visitors — anonymous visit statistics (hashed IP only, never the
+  // raw IP) + admin notes: the product_notes table and the
+  // quotes.admin_note column. The visitors table is keyed by the shop's
+  // random client id (localStorage); without one the stable IP hash is
+  // the key. The ALTER runs only when the column is missing, so a
+  // retried migration never fails on an existing column.
+  try {
+    const flag8 = await env.STOCK_DB.prepare(
+      "SELECT value FROM schema_meta WHERE key = 'v8_visitors'",
+    ).first();
+    if (!flag8 || flag8.value !== '1') {
+      const cols = await env.STOCK_DB.prepare('PRAGMA table_info(quotes)').all();
+      const hasAdminNote = (cols.results || []).some((c) => c.name === 'admin_note');
+      const stmts = [
+        env.STOCK_DB.prepare(
+          'CREATE TABLE IF NOT EXISTS visitors (' +
+          'id TEXT PRIMARY KEY, ' +
+          'ip_hash TEXT NOT NULL, ' +
+          "ua TEXT NOT NULL DEFAULT '', " +
+          'first_seen INTEGER NOT NULL, ' +
+          'last_seen INTEGER NOT NULL, ' +
+          'visit_count INTEGER NOT NULL DEFAULT 1, ' +
+          "pages TEXT NOT NULL DEFAULT '{}', " +
+          "note TEXT NOT NULL DEFAULT '')",
+        ),
+        env.STOCK_DB.prepare(
+          'CREATE TABLE IF NOT EXISTS product_notes (' +
+          'id TEXT PRIMARY KEY, ' +
+          "note TEXT NOT NULL DEFAULT '', " +
+          'updated_at INTEGER NOT NULL)',
+        ),
+      ];
+      if (!hasAdminNote) {
+        stmts.push(env.STOCK_DB.prepare(
+          "ALTER TABLE quotes ADD COLUMN admin_note TEXT NOT NULL DEFAULT ''",
+        ));
+      }
+      stmts.push(env.STOCK_DB.prepare(
+        "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('v8_visitors', '1')",
+      ));
+      await env.STOCK_DB.batch(stmts);
+    }
+  } catch (e) {
+    console.error('ensureSchema v8 error:', e && e.message ? e.message : e);
+  }
   schemaChecked = true;
 }
 
@@ -454,6 +501,18 @@ async function ipHash(request, env) {
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   const day = new Date().toISOString().slice(0, 10); // salt rotates daily
   return sha256Hex(ip + '|' + day + '|' + (env.RATE_LIMIT_SALT || 'locallink-stock-default-salt'));
+}
+
+// Visitor statistics (v8) use a STABLE hash: the same visitor must map
+// to the same row across days, unlike ipHash() above, whose salt rotates
+// daily. The raw IP is never stored — only this hash.
+const VISITOR_SALT = 'locallink-visitor-v1';
+const VISITOR_RETENTION_DAYS = 90;
+const VISITOR_MAX_ROWS = 5000;
+
+async function visitorIpHash(request) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  return sha256Hex(ip + '|' + VISITOR_SALT);
 }
 
 async function rateLimit(env, key, limit, windowSec) {
@@ -738,6 +797,212 @@ async function handleSecurityEvents(env, request) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Visitor statistics (v8) + admin notes                               */
+/* ------------------------------------------------------------------ */
+
+function cleanVisitorId(v) {
+  if (typeof v !== 'string') return '';
+  const t = v.trim();
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(t)) return '';
+  return t;
+}
+
+function pageKeyFor(event, path, section) {
+  if (event === 'section' && section) return 'section:' + section;
+  return path || '#/';
+}
+
+// POST /api/visit — public, fire-and-forget beacon from the shop.
+// Body: {client_id, event: 'load'|'section', path, section, lang}.
+// A 'load' event counts as a new visit; a 'section' event only records
+// the page viewed. The beacon is cross-origin (the shop is a static
+// site), so this endpoint deliberately skips originAllowed — CORS
+// headers + a per-IP rate limit are the protection.
+async function handleVisit(env, request) {
+  const allowed = await checkRateLimit(request, env, 'visit', 60, 60);
+  if (!allowed) return error('ძალიან ბევრი მოთხოვნა — ცოტა ხანში სცადეთ.', 429, corsHeaders(request));
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return error('არასწორი მონაცემები.', 400, corsHeaders(request));
+  }
+  const ipHash = await visitorIpHash(request);
+  const clientId = cleanVisitorId(body && body.client_id);
+  const id = clientId || ipHash;
+  const event = body && body.event === 'section' ? 'section' : 'load';
+  const path = cleanText(body && body.path, 200) || '#/';
+  const section = cleanText(body && body.section, 100);
+  const ua = (request.headers.get('User-Agent') || '').slice(0, 120);
+  const now = Date.now();
+  const key = pageKeyFor(event, path, section);
+  try {
+    const row = await env.STOCK_DB.prepare(
+      'SELECT visit_count, pages FROM visitors WHERE id = ?',
+    ).bind(id).first();
+    let pages = {};
+    let visits = 1;
+    if (row) {
+      try {
+        pages = JSON.parse(row.pages);
+        if (!pages || typeof pages !== 'object' || Array.isArray(pages)) pages = {};
+      } catch {
+        pages = {};
+      }
+      visits = (row.visit_count || 0) + (event === 'load' ? 1 : 0);
+      if (visits < 1) visits = 1;
+    }
+    if (Object.prototype.hasOwnProperty.call(pages, key)) {
+      pages[key] = (pages[key] || 0) + 1;
+    } else if (Object.keys(pages).length < 100) {
+      pages[key] = 1;
+    }
+    if (row) {
+      await env.STOCK_DB.prepare(
+        'UPDATE visitors SET ip_hash = ?, ua = ?, last_seen = ?, visit_count = ?, pages = ? WHERE id = ?',
+      ).bind(ipHash, ua, now, visits, JSON.stringify(pages), id).run();
+    } else {
+      await env.STOCK_DB.prepare(
+        'INSERT INTO visitors (id, ip_hash, ua, first_seen, last_seen, visit_count, pages, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).bind(id, ipHash, ua, now, now, visits, JSON.stringify(pages), '').run();
+    }
+    // Prune rows older than 90 days so the table does not grow forever.
+    await env.STOCK_DB.prepare(
+      'DELETE FROM visitors WHERE last_seen < ?',
+    ).bind(now - VISITOR_RETENTION_DAYS * 24 * 60 * 60 * 1000).run();
+    const countRow = await env.STOCK_DB.prepare('SELECT COUNT(*) AS n FROM visitors').first();
+    const total = countRow ? countRow.n : 0;
+    if (total > VISITOR_MAX_ROWS) {
+      await env.STOCK_DB.prepare(
+        'DELETE FROM visitors WHERE id IN (SELECT id FROM visitors ORDER BY last_seen ASC LIMIT ?)',
+      ).bind(total - VISITOR_MAX_ROWS).run();
+    }
+  } catch (e) {
+    console.error('handleVisit error:', e && e.message ? e.message : e);
+    return error('ვერ ჩაიწერა.', 500, corsHeaders(request));
+  }
+  return json({ ok: true }, 200, corsHeaders(request));
+}
+
+// GET /api/admin/visitors — newest first, with unique-visitor totals
+// for today (since 00:00 UTC), the last 7 days and the last 30 days.
+async function handleVisitorsGet(env, request) {
+  const session = await requireSession(env, request);
+  if (!session) return error('შესვლა საჭიროა.', 401);
+  const now = Date.now();
+  const dayStart = new Date();
+  dayStart.setUTCHours(0, 0, 0, 0);
+  const todayMs = dayStart.getTime();
+  const { results } = await env.STOCK_DB.prepare(
+    'SELECT id, ip_hash, ua, first_seen, last_seen, visit_count, pages, note FROM visitors ORDER BY last_seen DESC LIMIT 200',
+  ).all();
+  const countSince = async (ms) => {
+    const r = await env.STOCK_DB.prepare('SELECT COUNT(*) AS n FROM visitors WHERE last_seen >= ?').bind(ms).first();
+    return r ? r.n : 0;
+  };
+  const visitors = (results || []).map((r) => {
+    let pages = {};
+    try {
+      pages = JSON.parse(r.pages);
+      if (!pages || typeof pages !== 'object' || Array.isArray(pages)) pages = {};
+    } catch {
+      pages = {};
+    }
+    return {
+      id: r.id,
+      ip: String(r.ip_hash).slice(0, 12),
+      ua: r.ua || '',
+      first_seen: r.first_seen,
+      last_seen: r.last_seen,
+      visit_count: r.visit_count,
+      pages,
+      note: r.note || '',
+    };
+  });
+  return json({
+    visitors,
+    totals: {
+      today: await countSince(todayMs),
+      last7: await countSince(now - 7 * 24 * 60 * 60 * 1000),
+      last30: await countSince(now - 30 * 24 * 60 * 60 * 1000),
+    },
+  });
+}
+
+// POST /api/admin/visitors/:id/note — admin-only note on one visitor.
+// Empty note clears it.
+async function handleVisitorNote(env, request, id) {
+  if (!originAllowed(request)) return error('არასწორი წყარო (Origin).', 403);
+  const session = await requireSession(env, request);
+  if (!session) return error('შესვლა საჭიროა.', 401);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return error('არასწორი მონაცემები.', 400);
+  }
+  const note = typeof body.note === 'string' ? body.note.trim().slice(0, 1000) : '';
+  const res = await env.STOCK_DB.prepare('UPDATE visitors SET note = ? WHERE id = ?').bind(note, id).run();
+  const changes = res && res.meta ? res.meta.changes : 0;
+  if (!changes) return error('ვიზიტორი ვერ მოიძებნა.', 404);
+  return json({ ok: true, id, note });
+}
+
+// POST /api/admin/quotes/:id/note — admin-only note on one order card.
+// Empty note clears it. The note never appears on the shop, in receipts
+// or in customer messages.
+async function handleQuoteNote(env, request, id) {
+  if (!originAllowed(request)) return error('არასწორი წყარო (Origin).', 403);
+  const session = await requireSession(env, request);
+  if (!session) return error('შესვლა საჭიროა.', 401);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return error('არასწორი მონაცემები.', 400);
+  }
+  const note = typeof body.note === 'string' ? body.note.trim().slice(0, 1000) : '';
+  const res = await env.STOCK_DB.prepare('UPDATE quotes SET admin_note = ? WHERE id = ?').bind(note, id).run();
+  const changes = res && res.meta ? res.meta.changes : 0;
+  if (!changes) return error('ბარათი ვერ მოიძებნა.', 404);
+  return json({ ok: true, id, admin_note: note });
+}
+
+// GET /api/admin/product-notes — all product notes as {id: note}.
+async function handleProductNotesGet(env, request) {
+  const session = await requireSession(env, request);
+  if (!session) return error('შესვლა საჭიროა.', 401);
+  const { results } = await env.STOCK_DB.prepare('SELECT id, note FROM product_notes').all();
+  const notes = {};
+  for (const r of results || []) notes[r.id] = r.note || '';
+  return json({ notes });
+}
+
+// POST /api/admin/product-notes — admin-only note on one product
+// (built-in or admin-added, id "prod-<slug>"). Empty note clears it.
+async function handleProductNotesPost(env, request) {
+  if (!originAllowed(request)) return error('არასწორი წყარო (Origin).', 403);
+  const session = await requireSession(env, request);
+  if (!session) return error('შესვლა საჭიროა.', 401);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return error('არასწორი მონაცემები.', 400);
+  }
+  const id = body && body.id;
+  if (typeof id !== 'string' || !id.startsWith('prod-') || !(await isPriceableId(env, id))) {
+    return error('არასწორი პროდუქტი.', 400);
+  }
+  const note = typeof body.note === 'string' ? body.note.trim().slice(0, 1000) : '';
+  await env.STOCK_DB.prepare(
+    'INSERT INTO product_notes (id, note, updated_at) VALUES (?, ?, ?) ' +
+    'ON CONFLICT(id) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at',
+  ).bind(id, note, Date.now()).run();
+  return json({ ok: true, id, note });
+}
+
+/* ------------------------------------------------------------------ */
 /* Calculator (quotes)                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -800,7 +1065,7 @@ async function handleQuotesGet(env, request) {
   const session = await requireSession(env, request);
   if (!session) return error('შესვლა საჭიროა.', 401);
   const { results } = await env.STOCK_DB.prepare(
-    'SELECT id, first_name, last_name, phone, note, items, total_once, total_monthly, created_at FROM quotes ORDER BY id DESC LIMIT 200',
+    'SELECT id, first_name, last_name, phone, note, items, total_once, total_monthly, created_at, admin_note FROM quotes ORDER BY id DESC LIMIT 200',
   ).all();
   return json({
     quotes: (results || []).map((r) => {
@@ -817,6 +1082,7 @@ async function handleQuotesGet(env, request) {
         last_name: r.last_name,
         phone: r.phone,
         note: r.note,
+        admin_note: r.admin_note || '',
         items,
         total_once: r.total_once,
         total_monthly: r.total_monthly,
@@ -887,7 +1153,7 @@ async function handleQuoteItems(env, request, id) {
     return error('არასწორი მონაცემები.', 400);
   }
   const row = await env.STOCK_DB.prepare(
-    'SELECT id, first_name, last_name, phone, note, items, total_once, total_monthly, created_at FROM quotes WHERE id = ?',
+    'SELECT id, first_name, last_name, phone, note, items, total_once, total_monthly, created_at, admin_note FROM quotes WHERE id = ?',
   ).bind(id).first();
   if (!row) return error('ბარათი ვერ მოიძებნა.', 404);
   let current = [];
@@ -975,6 +1241,7 @@ async function handleQuoteItems(env, request, id) {
       last_name: row.last_name,
       phone: row.phone,
       note: row.note,
+      admin_note: row.admin_note || '',
       items: built.items,
       total_once: built.totalOnce,
       total_monthly: built.totalMonthly,
@@ -1189,6 +1456,10 @@ function adminRowsHtml() {
         '<input class="num incoming-input" type="number" inputmode="numeric" min="0" max="99999" placeholder="—">' +
       '</div>' +
       '<div class="err row-err" hidden></div>' +
+      '<div class="field"><label>ადმინის ჩანიშვნა</label>' +
+        '<textarea data-note-for="' + p.slug + '" rows="2" placeholder="ჩანიშვნა…"></textarea></div>' +
+      '<button class="btn btn-outline btn-sm" type="button" data-save-product-note="' + p.slug + '">ჩანიშვნის შენახვა</button> ' +
+      '<span class="saved" data-note-saved="' + p.slug + '" hidden>შენახულია ✓</span>' +
       '<button class="btn" type="button" data-save>შენახვა</button>' +
       '<span class="saved" hidden>შენახულია ✓</span>' +
     '</div>',
@@ -1301,6 +1572,8 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
 .price-ctl input[type=number]::-webkit-outer-spin-button,.price-ctl input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
 .btn-sm{padding:8px 14px;font-size:14px}
 .btn-reset{background:transparent;border-color:rgba(255,255,255,.25);color:var(--muted)}
+.vis-totals{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:16px 0}
+.vis-pages{font-size:14px;color:var(--muted);margin:0 0 10px;word-break:break-word}
 </style>
 </head>
 <body>
@@ -1323,6 +1596,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       <button class="tab active" id="tab-btn-stock" type="button">მარაგი</button>
       <button class="tab" id="tab-btn-calc" type="button">კალკულატორი</button>
       <button class="tab" id="tab-btn-prices" type="button">ფასები</button>
+      <button class="tab" id="tab-btn-visitors" type="button">ვიზიტორები</button>
     </div>
     <div id="tab-stock">
       <p class="sub">ცარიელი ველი = რაოდენობა არ ჩანს მაღაზიაში.</p>
@@ -1362,6 +1636,15 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       <p class="sub">ფასის და ფასდაკლების შეცვლა მაშინვე აისახება კალკულატორში; სერვისების ფასები — საიტზეც.</p>
       <div class="err" id="prices-err" hidden></div>
       <div id="price-rows"><p class="sub">იტვირთება…</p></div>
+    </div>
+    <div id="tab-visitors" hidden>
+      <p class="sub">ანონიმური სტატისტიკა: IP მისამართები არ ინახება (მხოლოდ ჰეში), ჩანაწერები 90 დღის შემდეგ იშლება.</p>
+      <div class="vis-totals">
+        <div class="total-box"><span>დღეს</span><strong id="vis-today">—</strong></div>
+        <div class="total-box"><span>7 დღე</span><strong id="vis-7d">—</strong></div>
+        <div class="total-box"><span>30 დღე</span><strong id="vis-30d">—</strong></div>
+      </div>
+      <div id="visitor-list"><p class="sub">იტვირთება…</p></div>
     </div>
   </div>
 </div>
@@ -1414,8 +1697,26 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
         inc.value = (e.incoming === null || e.incoming === undefined) ? '' : String(e.incoming);
       }
       renderCustomRows(data);
-      return loadStockPrices();
+      return loadStockPrices().then(function () { return loadProductNotes(); });
     });
+  }
+
+  /* Admin notes on products (built-in + custom): loaded once per stock
+     visit and filled into the note textareas. A save never touches
+     stock counts or prices — it only writes product_notes. */
+  function loadProductNotes() {
+    return fetch('/api/admin/product-notes').then(function (res) {
+      if (!res.ok) throw new Error('notes');
+      return res.json();
+    }).then(function (data) {
+      var notes = (data && data.notes) || {};
+      var areas = document.querySelectorAll('[data-note-for]');
+      for (var i = 0; i < areas.length; i++) {
+        var slug = areas[i].getAttribute('data-note-for');
+        var n = notes['prod-' + slug];
+        if (n) areas[i].value = n;
+      }
+    }).catch(function () { /* note fields stay empty */ });
   }
 
   // Admin-added products render as stock rows just like the built-in
@@ -1445,6 +1746,10 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
           '<input class="num incoming-input" type="number" inputmode="numeric" min="0" max="99999" placeholder="—" value="' + iVal + '">' +
         '</div>' +
         '<div class="err row-err" hidden></div>' +
+        '<div class="field"><label>ადმინის ჩანიშვნა</label>' +
+          '<textarea data-note-for="' + slugs[i] + '" rows="2" placeholder="ჩანიშვნა…"></textarea></div>' +
+        '<button class="btn btn-outline btn-sm" type="button" data-save-product-note="' + slugs[i] + '">ჩანიშვნის შენახვა</button> ' +
+        '<span class="saved" data-note-saved="' + slugs[i] + '" hidden>შენახულია ✓</span>' +
         '<button class="btn" type="button" data-save>შენახვა</button>' +
         '<span class="saved" hidden>შენახულია ✓</span>' +
       '</div>';
@@ -1583,6 +1888,26 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
         }
       });
     }
+    /* Admin-only note on a product card: saves to product_notes and
+       never touches stock counts or prices. */
+    var saveNoteBtn = e.target.closest ? e.target.closest('[data-save-product-note]') : null;
+    if (saveNoteBtn) {
+      var slugN = saveNoteBtn.getAttribute('data-save-product-note');
+      var taP = document.querySelector('[data-note-for="' + slugN + '"]');
+      var noteP = taP ? taP.value : '';
+      saveNoteBtn.disabled = true;
+      fetch('/api/admin/product-notes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'prod-' + slugN, note: noteP })
+      }).then(function (res) {
+        saveNoteBtn.disabled = false;
+        if (!res.ok) throw new Error('save');
+        var savedP = document.querySelector('[data-note-saved="' + slugN + '"]');
+        if (savedP) { savedP.hidden = false; setTimeout(function () { savedP.hidden = true; }, 2000); }
+      }).catch(function () { saveNoteBtn.disabled = false; });
+      return;
+    }
   });
 
   /* Add a new product (+ button in the stock tab). */
@@ -1651,14 +1976,16 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
     var btns = {
       stock: document.getElementById('tab-btn-stock'),
       calc: document.getElementById('tab-btn-calc'),
-      prices: document.getElementById('tab-btn-prices')
+      prices: document.getElementById('tab-btn-prices'),
+      visitors: document.getElementById('tab-btn-visitors')
     };
     var tabs = {
       stock: document.getElementById('tab-stock'),
       calc: document.getElementById('tab-calc'),
-      prices: document.getElementById('tab-prices')
+      prices: document.getElementById('tab-prices'),
+      visitors: document.getElementById('tab-visitors')
     };
-    var keys = ['stock', 'calc', 'prices'];
+    var keys = ['stock', 'calc', 'prices', 'visitors'];
     for (var i = 0; i < keys.length; i++) {
       var on = keys[i] === which;
       if (on) btns[keys[i]].classList.add('active'); else btns[keys[i]].classList.remove('active');
@@ -1667,7 +1994,67 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
     if (which === 'stock') { loadStockPrices(); }
     if (which === 'calc') { loadCatalog(); loadQuotes(); }
     if (which === 'prices') { loadPrices(); }
+    if (which === 'visitors') { loadVisitors(); }
   }
+
+  /* Visitor statistics: totals + one card per visitor (newest first).
+     The IP is shown only as a 12-char hash prefix; the raw IP is never
+     stored or shown. */
+  function loadVisitors() {
+    var box = document.getElementById('visitor-list');
+    fetch('/api/admin/visitors').then(function (res) {
+      if (!res.ok) throw new Error('visitors');
+      return res.json();
+    }).then(function (data) {
+      var t = (data && data.totals) || {};
+      document.getElementById('vis-today').textContent = String(t.today || 0);
+      document.getElementById('vis-7d').textContent = String(t.last7 || 0);
+      document.getElementById('vis-30d').textContent = String(t.last30 || 0);
+      renderVisitors((data && data.visitors) || []);
+    }).catch(function () {
+      box.innerHTML = '<p class="sub">ვერ ჩაიტვირთა.</p>';
+    });
+  }
+
+  function renderVisitors(list) {
+    var box = document.getElementById('visitor-list');
+    if (!list.length) { box.innerHTML = '<p class="sub">ვიზიტორები ჯერ არ არიან.</p>'; return; }
+    var out = '';
+    for (var i = 0; i < list.length; i++) {
+      var v = list[i];
+      var first = new Date(v.first_seen).toLocaleString('ka-GE');
+      var last = new Date(v.last_seen).toLocaleString('ka-GE');
+      var keys = Object.keys(v.pages || {});
+      var parts = [];
+      for (var k = 0; k < keys.length; k++) parts.push(escHtml(keys[k]) + ' ×' + v.pages[keys[k]]);
+      var pages = parts.length ? parts.join(' · ') : '—';
+      out += '<div class="card"><div class="quote-head"><h2><code>' + escHtml(v.ip) + '</code></h2><span class="quote-date">' + last + '</span></div>' +
+        '<p class="quote-meta">ვიზიტები: ' + v.visit_count + ' · პირველად: ' + first + '</p>' +
+        '<p class="vis-pages">ნანახი: ' + pages + '</p>' +
+        '<div class="field"><label>ჩანიშვნა</label><textarea data-visitor-note="' + escHtml(v.id) + '" rows="2">' + escHtml(v.note || '') + '</textarea></div>' +
+        '<button class="btn btn-outline btn-sm" type="button" data-visitor-note-save="' + escHtml(v.id) + '">ჩანიშვნის შენახვა</button> <span class="saved" data-visitor-note-saved="' + escHtml(v.id) + '" hidden>შენახულია ✓</span></div>';
+    }
+    box.innerHTML = out;
+  }
+
+  document.getElementById('visitor-list').addEventListener('click', function (e) {
+    var btn = e.target.closest ? e.target.closest('[data-visitor-note-save]') : null;
+    if (!btn) return;
+    var id = btn.getAttribute('data-visitor-note-save');
+    var ta = document.querySelector('[data-visitor-note="' + id + '"]');
+    var note = ta ? ta.value : '';
+    btn.disabled = true;
+    fetch('/api/admin/visitors/' + encodeURIComponent(id) + '/note', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note: note })
+    }).then(function (res) {
+      btn.disabled = false;
+      if (!res.ok) throw new Error('save');
+      var saved = document.querySelector('[data-visitor-note-saved="' + id + '"]');
+      if (saved) { saved.hidden = false; setTimeout(function () { saved.hidden = true; }, 2000); }
+    }).catch(function () { btn.disabled = false; });
+  });
 
   function loadCatalog() {
     if (catalogLoaded) return;
@@ -1826,6 +2213,10 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       if (q.total_once > 0) totals.push('ერთჯერადი: ' + q.total_once + '₾');
       if (q.total_monthly > 0) totals.push('ყოველთვიური: ' + q.total_monthly + '₾/თვე');
       out += '<p class="quote-total">' + (totals.length ? totals.join(' · ') : 'ერთჯერადი: 0₾') + '</p>';
+      /* Admin-only note on the card: never shown on the shop, in a
+         receipt or in a customer message — only here, in the admin. */
+      out += '<div class="field"><label>ადმინის ჩანიშვნა</label><textarea data-admin-note="' + q.id + '" rows="2">' + escHtml(q.admin_note || '') + '</textarea></div>' +
+        '<button class="btn btn-outline btn-sm" type="button" data-save-admin-note="' + q.id + '">ჩანიშვნის შენახვა</button> <span class="saved" data-admin-note-saved="' + q.id + '" hidden>შენახულია ✓</span>';
       // Clear-all sits next to "+ დამატება" (the edit controls
       // together) and only exists while there is something to clear.
       // The receipt button likewise only exists while the card has
@@ -2224,6 +2615,27 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       if (q) copyReceipt(copy, q);
       return;
     }
+    /* Admin-only note on a quote card: saves to the quotes.admin_note
+       column and stays in the admin — never in receipts or messages. */
+    var saveNote = e.target.closest ? e.target.closest('[data-save-admin-note]') : null;
+    if (saveNote) {
+      var qidN = saveNote.getAttribute('data-save-admin-note');
+      var taN = document.querySelector('[data-admin-note="' + qidN + '"]');
+      var noteN = taN ? taN.value : '';
+      saveNote.disabled = true;
+      fetch('/api/admin/quotes/' + qidN + '/note', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: noteN })
+      }).then(function (res) {
+        saveNote.disabled = false;
+        if (!res.ok) throw new Error('save');
+        if (quotesById[qidN]) quotesById[qidN].admin_note = noteN;
+        var savedN = document.querySelector('[data-admin-note-saved="' + qidN + '"]');
+        if (savedN) { savedN.hidden = false; setTimeout(function () { savedN.hidden = true; }, 2000); }
+      }).catch(function () { saveNote.disabled = false; });
+      return;
+    }
     var delItem = e.target.closest ? e.target.closest('[data-del-item]') : null;
     if (delItem) {
       var card = delItem.closest ? delItem.closest('.card') : null;
@@ -2437,6 +2849,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
   }
 
   document.getElementById('tab-btn-prices').addEventListener('click', function () { switchTab('prices'); });
+  document.getElementById('tab-btn-visitors').addEventListener('click', function () { switchTab('visitors'); });
 
   document.getElementById('price-rows').addEventListener('input', function (e) {
     var row = e.target.closest ? e.target.closest('[data-price-row]') : null;
@@ -2587,6 +3000,22 @@ export default {
       return handlePublicPrices(env, request);
     }
 
+    if (path === '/api/visit' && request.method === 'OPTIONS') {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          ...corsHeaders(request),
+          'Access-Control-Allow-Methods': 'POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type',
+          'Access-Control-Max-Age': '86400',
+          ...SECURITY_HEADERS,
+        },
+      });
+    }
+    if (path === '/api/visit' && request.method === 'POST') {
+      return handleVisit(env, request);
+    }
+
     if (path === '/api/admin/login' && request.method === 'POST') {
       return handleLogin(env, request);
     }
@@ -2631,6 +3060,30 @@ export default {
         return error('არასწორი ბარათი.', 400);
       }
       return handleQuoteItems(env, request, id);
+    }
+    if (path.startsWith('/api/admin/quotes/') && path.endsWith('/note') && request.method === 'POST') {
+      const mid = path.slice('/api/admin/quotes/'.length, path.length - '/note'.length);
+      const id = parseInt(mid, 10);
+      if (!Number.isInteger(id) || id < 1 || String(id) !== mid) {
+        return error('არასწორი ბარათი.', 400);
+      }
+      return handleQuoteNote(env, request, id);
+    }
+    if (path === '/api/admin/visitors' && request.method === 'GET') {
+      return handleVisitorsGet(env, request);
+    }
+    if (path.startsWith('/api/admin/visitors/') && path.endsWith('/note') && request.method === 'POST') {
+      const mid = path.slice('/api/admin/visitors/'.length, path.length - '/note'.length);
+      if (!mid || mid.includes('/')) {
+        return error('არასწორი ვიზიტორი.', 400);
+      }
+      return handleVisitorNote(env, request, mid);
+    }
+    if (path === '/api/admin/product-notes' && request.method === 'GET') {
+      return handleProductNotesGet(env, request);
+    }
+    if (path === '/api/admin/product-notes' && request.method === 'POST') {
+      return handleProductNotesPost(env, request);
     }
     if (path === '/api/admin/prices' && request.method === 'GET') {
       return handleAdminPricesGet(env, request);

@@ -1314,6 +1314,170 @@ let cookie = null;
   check('edit: all test cards gone after cleanup', !idsFinal.includes(qid) && !idsFinal.includes(qSingle) && !idsFinal.includes(qPart) && !idsFinal.includes(qAll) && !idsFinal.includes(qBatch) && !idsFinal.includes(qBPart) && !idsFinal.includes(qQty) && !idsFinal.includes(qClear), idsFinal.join(','));
 }
 
+// ---------- visitor statistics + admin notes (v8) ----------
+{
+  const auth = { Cookie: cookie };
+  const jsonHeaders = { 'Content-Type': 'application/json', ...auth };
+
+  // Admin page markers.
+  const page0 = await req('GET', '/admin');
+  const html0 = await page0.text();
+  check('visitors: admin page has visitors tab', html0.includes('tab-btn-visitors') && html0.includes('ვიზიტორები') && html0.includes('/api/admin/visitors') && html0.includes('visitor-list') && html0.includes('vis-today'));
+  check('visitors: admin page has note fields', html0.includes('data-admin-note') && html0.includes('data-save-admin-note') && html0.includes('data-save-product-note') && html0.includes('data-note-for') && html0.includes('data-visitor-note') && html0.includes('/api/admin/product-notes'));
+  check('visitors: inline script still has no backticks or ${ }', (() => {
+    const s = html0.indexOf('<script>');
+    const e2 = html0.indexOf('</script>', s);
+    const inline = s >= 0 && e2 > s ? html0.slice(s + 8, e2) : '';
+    return inline.length > 0 && !inline.includes('`') && !inline.includes('${');
+  })());
+
+  // Public visit endpoint: preflight + first visit.
+  const noAuthV = await req('GET', '/api/admin/visitors', { ip: '10.1.0.1' });
+  check('visitors: list rejects unauthenticated', noAuthV.status === 401);
+  const pre = await req('OPTIONS', '/api/visit', { ip: '10.1.0.1', headers: { Origin: 'https://locallink.store' } });
+  check('visit: OPTIONS preflight 204 with CORS', pre.status === 204 && pre.headers.get('access-control-allow-origin') === 'https://locallink.store' && (pre.headers.get('access-control-allow-methods') || '').includes('POST'));
+  const badJson = await req('POST', '/api/visit', { ip: '10.1.0.1', headers: { 'Content-Type': 'application/json' }, body: '{not json' });
+  check('visit: malformed JSON 400', badJson.status === 400);
+
+  const v1 = await req('POST', '/api/visit', { ip: '10.1.0.2', headers: { 'Content-Type': 'application/json', 'User-Agent': 'HarnessBrowser/1.0 test agent string' }, body: { client_id: 'a1b2c3d4e5f6a7b8', event: 'load', path: '#/', section: '', lang: 'ka' } });
+  check('visit: first load 200', v1.status === 200, 'status=' + v1.status);
+  const list1 = await req('GET', '/api/admin/visitors', { ip: '10.1.0.2', headers: auth });
+  const list1Data = await list1.json();
+  check('visit: one visitor after first load', list1.status === 200 && list1Data.visitors.length === 1, JSON.stringify(list1Data).slice(0, 300));
+  const vis = list1Data.visitors[0];
+  check('visit: row has visit_count 1 + home page', vis.visit_count === 1 && vis.pages && vis.pages['#/'] === 1, JSON.stringify(vis));
+  check('visit: ip is 12-char hash prefix', typeof vis.ip === 'string' && /^[0-9a-f]{12}$/.test(vis.ip), vis.ip);
+  check('visit: totals today/7d/30d = 1', list1Data.totals && list1Data.totals.today === 1 && list1Data.totals.last7 === 1 && list1Data.totals.last30 === 1, JSON.stringify(list1Data.totals));
+  check('visit: first/last seen set', Number.isInteger(vis.first_seen) && Number.isInteger(vis.last_seen) && vis.first_seen <= vis.last_seen);
+
+  // Second load from the same browser: visit_count 2, no new row.
+  await req('POST', '/api/visit', { ip: '10.1.0.2', headers: { 'Content-Type': 'application/json' }, body: { client_id: 'a1b2c3d4e5f6a7b8', event: 'load', path: '#/product/nfc-stand', section: '', lang: 'en' } });
+  const list2 = await req('GET', '/api/admin/visitors', { ip: '10.1.0.2', headers: auth });
+  const list2Data = await list2.json();
+  check('visit: repeat load increments visit_count, same row', list2Data.visitors.length === 1 && list2Data.visitors[0].visit_count === 2 && list2Data.visitors[0].pages['#/'] === 1 && list2Data.visitors[0].pages['#/product/nfc-stand'] === 1, JSON.stringify(list2Data.visitors[0]));
+
+  // Section view: pages gain the section, visit_count stays.
+  await req('POST', '/api/visit', { ip: '10.1.0.2', headers: { 'Content-Type': 'application/json' }, body: { client_id: 'a1b2c3d4e5f6a7b8', event: 'section', path: '#/', section: 'services', lang: 'ka' } });
+  const list3 = await req('GET', '/api/admin/visitors', { ip: '10.1.0.2', headers: auth });
+  const vis3 = (await list3.json()).visitors[0];
+  check('visit: section view records page, not a visit', vis3.visit_count === 2 && vis3.pages['section:services'] === 1, JSON.stringify(vis3.pages));
+
+  // Same IP, different browser (client id): a second row, same ip prefix.
+  await req('POST', '/api/visit', { ip: '10.1.0.2', headers: { 'Content-Type': 'application/json' }, body: { client_id: 'bbbbccccddddeeee', event: 'load', path: '#/cart', section: '', lang: 'ru' } });
+  const list4 = await req('GET', '/api/admin/visitors', { ip: '10.1.0.2', headers: auth });
+  const list4Data = await list4.json();
+  check('visit: second client id is a second row', list4Data.visitors.length === 2, 'n=' + list4Data.visitors.length);
+  check('visit: same IP shares the hash prefix', list4Data.visitors.every((v) => v.ip === vis.ip), JSON.stringify(list4Data.visitors.map((v) => v.ip)));
+
+  // No client id: the IP hash itself is the key.
+  await req('POST', '/api/visit', { ip: '10.1.0.3', headers: { 'Content-Type': 'application/json' }, body: { event: 'load', path: '#/', section: '', lang: 'ka' } });
+  await req('POST', '/api/visit', { ip: '10.1.0.3', headers: { 'Content-Type': 'application/json' }, body: { event: 'load', path: '#/', section: '', lang: 'ka' } });
+  const list5 = await req('GET', '/api/admin/visitors', { ip: '10.1.0.3', headers: auth });
+  const list5Data = await list5.json();
+  const noIdRow = list5Data.visitors.find((v) => v.visit_count === 2 && v.pages['#/'] === 2);
+  check('visit: no client id falls back to IP-hash key', list5Data.visitors.length === 3 && !!noIdRow, 'n=' + list5Data.visitors.length);
+
+  // A different IP hashes differently, and no raw IP is stored anywhere.
+  await req('POST', '/api/visit', { ip: '10.1.0.9', headers: { 'Content-Type': 'application/json' }, body: { client_id: 'c9c9c9c9d9d9e9e9', event: 'load', path: '#/', section: '', lang: 'ka' } });
+  const list6 = await req('GET', '/api/admin/visitors', { ip: '10.1.0.9', headers: auth });
+  const list6Data = await list6.json();
+  const newRow = list6Data.visitors.find((v) => v.pages['#/'] === 1 && v.visit_count === 1);
+  check('visit: different IP has a different hash prefix', !!newRow && newRow.ip !== vis.ip, newRow && newRow.ip);
+  const storedHashes = db.prepare('SELECT ip_hash FROM visitors').all();
+  check('visit: DB stores 64-hex hashes only, no raw IP', storedHashes.length > 0 && storedHashes.every((r) => /^[0-9a-f]{64}$/.test(r.ip_hash)) && storedHashes.every((r) => !r.ip_hash.includes('10.1.0')), 'rows=' + storedHashes.length);
+  const storedIds = db.prepare('SELECT id FROM visitors').all();
+  check('visit: visitor ids never contain a raw IP', storedIds.every((r) => !String(r.id).includes('10.1.0')), 'ids=' + storedIds.length);
+
+  // Prune: a row older than 90 days disappears on the next write.
+  db.prepare("INSERT INTO visitors (id, ip_hash, ua, first_seen, last_seen, visit_count, pages, note) VALUES ('oldvisitor0000001', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '', ?, ?, 5, '{}', '')").run(Date.now() - 100 * 24 * 60 * 60 * 1000, Date.now() - 91 * 24 * 60 * 60 * 1000);
+  await req('POST', '/api/visit', { ip: '10.1.0.4', headers: { 'Content-Type': 'application/json' }, body: { client_id: 'd4d4d4d4e4e4f4f4', event: 'load', path: '#/', section: '', lang: 'ka' } });
+  const oldGone = db.prepare("SELECT COUNT(*) AS n FROM visitors WHERE id = 'oldvisitor0000001'").get().n;
+  check('visit: rows older than 90 days are pruned on write', oldGone === 0, 'n=' + oldGone);
+
+  // Visitor note: save, read back, clear, validation.
+  const visId = vis.id;
+  const noteNoAuth = await req('POST', '/api/admin/visitors/' + visId + '/note', { ip: '10.1.0.5', headers: { 'Content-Type': 'application/json' }, body: { note: 'x' } });
+  check('visitor note rejects unauthenticated', noteNoAuth.status === 401);
+  const noteCross = await req('POST', '/api/admin/visitors/' + visId + '/note', { ip: '10.1.0.5', headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example', ...auth }, body: { note: 'x' } });
+  check('visitor note rejects cross-site Origin', noteCross.status === 403);
+  const noteMissing = await req('POST', '/api/admin/visitors/no-such-visitor/note', { ip: '10.1.0.5', headers: jsonHeaders, body: { note: 'x' } });
+  check('visitor note missing visitor 404', noteMissing.status === 404);
+  const noteSave = await req('POST', '/api/admin/visitors/' + visId + '/note', { ip: '10.1.0.5', headers: jsonHeaders, body: { note: 'დაურეკა, დაინტერესდა სტენდით' } });
+  const noteSaveData = await noteSave.json();
+  check('visitor note save 200', noteSave.status === 200 && noteSaveData.note === 'დაურეკა, დაინტერესდა სტენდით', JSON.stringify(noteSaveData));
+  const listNote = await req('GET', '/api/admin/visitors', { ip: '10.1.0.5', headers: auth });
+  const notedRow = (await listNote.json()).visitors.find((v) => v.id === visId);
+  check('visitor note persists in list', notedRow && notedRow.note === 'დაურეკა, დაინტერესდა სტენდით', JSON.stringify(notedRow && notedRow.note));
+  const noteClear = await req('POST', '/api/admin/visitors/' + visId + '/note', { ip: '10.1.0.5', headers: jsonHeaders, body: { note: '' } });
+  check('visitor note empty clears it', noteClear.status === 200 && (await noteClear.json()).note === '');
+
+  // Quote admin note: save, read back, clear, validation.
+  const qmk = await req('POST', '/api/admin/quotes', { ip: '10.1.0.6', headers: jsonHeaders, body: { first_name: 'ჩანიშვნა', items: [{ id: 'logo', qty: 1 }] } });
+  const qidN = (await qmk.json()).id;
+  const qNoteNoAuth = await req('POST', '/api/admin/quotes/' + qidN + '/note', { ip: '10.1.0.6', headers: { 'Content-Type': 'application/json' }, body: { note: 'x' } });
+  check('quote note rejects unauthenticated', qNoteNoAuth.status === 401);
+  const qNoteCross = await req('POST', '/api/admin/quotes/' + qidN + '/note', { ip: '10.1.0.6', headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example', ...auth }, body: { note: 'x' } });
+  check('quote note rejects cross-site Origin', qNoteCross.status === 403);
+  const qNoteMissing = await req('POST', '/api/admin/quotes/99999/note', { ip: '10.1.0.6', headers: jsonHeaders, body: { note: 'x' } });
+  check('quote note missing card 404', qNoteMissing.status === 404);
+  const qNoteBad = await req('POST', '/api/admin/quotes/abc/note', { ip: '10.1.0.6', headers: jsonHeaders, body: { note: 'x' } });
+  check('quote note non-numeric id 400', qNoteBad.status === 400);
+  const qNoteSave = await req('POST', '/api/admin/quotes/' + qidN + '/note', { ip: '10.1.0.6', headers: jsonHeaders, body: { note: 'გადაიხადა ნახევარი' } });
+  const qNoteSaveData = await qNoteSave.json();
+  check('quote note save 200', qNoteSave.status === 200 && qNoteSaveData.admin_note === 'გადაიხადა ნახევარი', JSON.stringify(qNoteSaveData));
+  const qList = await req('GET', '/api/admin/quotes', { ip: '10.1.0.6', headers: auth });
+  const qCard = (await qList.json()).quotes.find((q) => q.id === qidN);
+  check('quote note persists in list', qCard && qCard.admin_note === 'გადაიხადა ნახევარი', JSON.stringify(qCard && qCard.admin_note));
+  const qNoteLong = await req('POST', '/api/admin/quotes/' + qidN + '/note', { ip: '10.1.0.6', headers: jsonHeaders, body: { note: 'ა'.repeat(1500) } });
+  const qNoteLongData = await qNoteLong.json();
+  check('quote note truncates to 1000 chars', qNoteLong.status === 200 && qNoteLongData.admin_note.length === 1000, 'len=' + (qNoteLongData.admin_note || '').length);
+  await req('POST', '/api/admin/quotes/' + qidN + '/note', { ip: '10.1.0.6', headers: jsonHeaders, body: { note: '' } });
+  const qList2 = await req('GET', '/api/admin/quotes', { ip: '10.1.0.6', headers: auth });
+  check('quote note empty clears it', (await qList2.json()).quotes.find((q) => q.id === qidN).admin_note === '');
+
+  // Product notes: get/save/overwrite/validation.
+  const pnNoAuth = await req('GET', '/api/admin/product-notes', { ip: '10.1.0.7' });
+  check('product notes GET rejects unauthenticated', pnNoAuth.status === 401);
+  const pnEmpty = await req('GET', '/api/admin/product-notes', { ip: '10.1.0.7', headers: auth });
+  const pnEmptyData = await pnEmpty.json();
+  check('product notes start empty', pnEmpty.status === 200 && pnEmptyData.notes && Object.keys(pnEmptyData.notes).length === 0, JSON.stringify(pnEmptyData));
+  const pnNoAuthPost = await req('POST', '/api/admin/product-notes', { ip: '10.1.0.7', headers: { 'Content-Type': 'application/json' }, body: { id: 'prod-nfc-stand', note: 'x' } });
+  check('product notes POST rejects unauthenticated', pnNoAuthPost.status === 401);
+  const pnCross = await req('POST', '/api/admin/product-notes', { ip: '10.1.0.7', headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example', ...auth }, body: { id: 'prod-nfc-stand', note: 'x' } });
+  check('product notes POST rejects cross-site Origin', pnCross.status === 403);
+  const pnBad = await req('POST', '/api/admin/product-notes', { ip: '10.1.0.7', headers: jsonHeaders, body: { id: 'nope', note: 'x' } });
+  check('product notes POST rejects unknown id', pnBad.status === 400);
+  const pnService = await req('POST', '/api/admin/product-notes', { ip: '10.1.0.7', headers: jsonHeaders, body: { id: 'logo', note: 'x' } });
+  check('product notes POST rejects service id', pnService.status === 400);
+  const pnSave = await req('POST', '/api/admin/product-notes', { ip: '10.1.0.7', headers: jsonHeaders, body: { id: 'prod-nfc-stand', note: 'შეკვეთილია 20 ცალი' } });
+  const pnSaveData = await pnSave.json();
+  check('product notes save 200', pnSave.status === 200 && pnSaveData.note === 'შეკვეთილია 20 ცალი', JSON.stringify(pnSaveData));
+  const pnGet = await req('GET', '/api/admin/product-notes', { ip: '10.1.0.7', headers: auth });
+  const pnGetData = await pnGet.json();
+  check('product notes persist in GET', pnGetData.notes['prod-nfc-stand'] === 'შეკვეთილია 20 ცალი', JSON.stringify(pnGetData.notes));
+  const pnOver = await req('POST', '/api/admin/product-notes', { ip: '10.1.0.7', headers: jsonHeaders, body: { id: 'prod-nfc-stand', note: 'განახლებული' } });
+  check('product notes overwrite 200', pnOver.status === 200 && (await pnOver.json()).note === 'განახლებული');
+  const pnClear = await req('POST', '/api/admin/product-notes', { ip: '10.1.0.7', headers: jsonHeaders, body: { id: 'prod-nfc-stand', note: '' } });
+  check('product notes empty clears it', pnClear.status === 200 && (await pnClear.json()).note === '');
+  // Custom product notes work too (uses the custom product from the v6 block).
+  const pnCustom = await req('POST', '/api/admin/product-notes', { ip: '10.1.0.7', headers: jsonHeaders, body: { id: 'prod-nfc-stikeri-mtsvane', note: 'მწვანე სტიკერი' } });
+  check('product notes save works for custom product', pnCustom.status === 200 && (await pnCustom.json()).note === 'მწვანე სტიკერი');
+
+  // Visit rate limit: 60/min per IP hash.
+  let lastStatus = 0;
+  for (let i = 0; i < 61; i++) {
+    const r = await req('POST', '/api/visit', { ip: '10.1.0.8', headers: { 'Content-Type': 'application/json' }, body: { client_id: 'e8e8e8e8f8f8a8a8', event: 'load', path: '#/', section: '', lang: 'ka' } });
+    lastStatus = r.status;
+  }
+  check('visit rate limit: 61st request 429', lastStatus === 429, 'last=' + lastStatus);
+  const otherIp = await req('POST', '/api/visit', { ip: '10.1.0.44', headers: { 'Content-Type': 'application/json' }, body: { client_id: 'e8e8e8e8f8f8a8a8', event: 'load', path: '#/', section: '', lang: 'ka' } });
+  check('visit rate limit is per-IP (other IP still 200)', otherIp.status === 200, 'status=' + otherIp.status);
+
+  // Cleanup: the test quote goes, the test visitors stay (no delete API).
+  const delQ = await req('DELETE', '/api/admin/quotes/' + qidN, { ip: '10.1.0.6', headers: auth });
+  check('visitors: cleanup deletes test quote', delQ.status === 200);
+}
+
 // ---------- logout ----------
 {
   const out = await req('POST', '/api/admin/logout', { ip: '10.0.0.6', headers: { Cookie: cookie } });
