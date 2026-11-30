@@ -781,8 +781,9 @@ function buildQuoteItems(bodyItems, catalogMap) {
     const qty = raw.qty;
     if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 1 || qty > 99) return null;
     // Always the EFFECTIVE catalog price — client-sent prices are ignored
-    // completely. Price editing lives ONLY in the Prices tab. When the
-    // service is discounted, the sale price is what the client pays.
+    // completely. Price editing lives in the Prices tab and the stock
+    // tab (same /api/admin/prices endpoint). When the service is
+    // discounted, the sale price is what the client pays.
     const price = (entry.salePrice === null || entry.salePrice === undefined)
       ? entry.price
       : entry.salePrice;
@@ -1055,6 +1056,9 @@ function adminRowsHtml() {
   return SLUGS.map((p) =>
     '<div class="card" data-row="' + p.slug + '">' +
       '<h2>' + p.name + '</h2>' +
+      '<div class="row"><label>ფასი (₾)</label>' +
+        '<input class="num price-input" type="number" inputmode="numeric" min="0" max="99999" placeholder="—">' +
+      '</div>' +
       '<div class="row"><label>მარაგშია (ცალი)</label>' +
         '<span class="stepper"><button type="button" data-step="-1" aria-label="−">−</button>' +
         '<input class="stock-input" type="number" inputmode="numeric" min="0" max="99999" placeholder="—">' +
@@ -1063,6 +1067,7 @@ function adminRowsHtml() {
       '<div class="row"><label>მალე დაემატება (ცალი)</label>' +
         '<input class="num incoming-input" type="number" inputmode="numeric" min="0" max="99999" placeholder="—">' +
       '</div>' +
+      '<div class="err row-err" hidden></div>' +
       '<button class="btn" type="button" data-save>შენახვა</button>' +
       '<span class="saved" hidden>შენახულია ✓</span>' +
     '</div>',
@@ -1129,7 +1134,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
 .calc-ctl .pr{font-weight:700;white-space:nowrap;font-size:15px;min-width:52px;text-align:right}
 .calc-ctl .pr s{color:var(--muted);font-weight:400}
 .calc-ctl .disc{color:#f5c86b;font-weight:700}
-.totals{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0}
+.totals{display:grid;grid-template-columns:1fr;gap:10px;margin:16px 0}
 .total-box{background:var(--surface2);border:1px solid var(--border);border-radius:12px;padding:12px;text-align:center}
 .total-box span{display:block;font-size:12px;color:var(--muted)}
 .total-box strong{font-size:20px}
@@ -1214,8 +1219,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
         <div class="field"><label for="q-note">შენიშვნა</label><textarea id="q-note"></textarea></div>
         <div id="calc-items"><p class="sub">იტვირთება…</p></div>
         <div class="totals">
-          <div class="total-box"><span>ერთჯერადი ჯამი</span><strong id="total-once">0₾</strong></div>
-          <div class="total-box"><span>ყოველთვიური ჯამი</span><strong id="total-monthly">0₾/თვე</strong></div>
+          <div class="total-box"><span>ჯამი</span><strong id="total-combined">0₾</strong></div>
         </div>
         <div class="err" id="calc-err" hidden></div>
         <button class="btn btn-block" id="calc-save" type="button">ბარათის შენახვა</button>
@@ -1240,6 +1244,29 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
   function showPanel() { loginView.hidden = true; panelView.hidden = false; }
   function showLogin() { panelView.hidden = true; loginView.hidden = false; pwInput.value = ''; }
 
+  // Effective prices for the stock tab (price input + the sale price the
+  // single save sends back so it never wipes a discount). Refreshed on
+  // every stock-tab visit so the stock tab, the Prices tab and the
+  // calculator always agree.
+  var stockPrices = {};
+  function loadStockPrices() {
+    return fetch('/api/admin/prices').then(function (res) {
+      if (!res.ok) throw new Error('prices');
+      return res.json();
+    }).then(function (data) {
+      var items = (data && data.items) || [];
+      for (var i = 0; i < items.length; i++) {
+        stockPrices[items[i].id] = { price: items[i].price, salePrice: (items[i].salePrice === undefined ? null : items[i].salePrice) };
+      }
+      var rows = document.querySelectorAll('#tab-stock [data-row]');
+      for (var j = 0; j < rows.length; j++) {
+        var pr = stockPrices['prod-' + rows[j].getAttribute('data-row')];
+        var input = rows[j].querySelector('.price-input');
+        if (input && pr && pr.price !== null && pr.price !== undefined) input.value = String(pr.price);
+      }
+    }).catch(function () { /* price inputs stay empty: the save skips the price */ });
+  }
+
   function loadStock() {
     return fetch('/api/admin/stock').then(function (res) {
       if (!res.ok) throw new Error('auth');
@@ -1255,6 +1282,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
         inc.value = (e.incoming === null || e.incoming === undefined) ? '' : String(e.incoming);
       }
       renderCustomRows(data);
+      return loadStockPrices();
     });
   }
 
@@ -1269,8 +1297,13 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       if (!e || !e.custom) continue;
       var sVal = (e.stock === null || e.stock === undefined) ? '' : String(e.stock);
       var iVal = (e.incoming === null || e.incoming === undefined) ? '' : String(e.incoming);
+      var pr = stockPrices['prod-' + slugs[i]];
+      var pVal = (pr && pr.price !== null && pr.price !== undefined) ? String(pr.price) : '';
       out += '<div class="card" data-row="' + slugs[i] + '">' +
         '<h2>' + escHtml(e.name) + '</h2>' +
+        '<div class="row"><label>ფასი (₾)</label>' +
+          '<input class="num price-input" type="number" inputmode="numeric" min="0" max="99999" placeholder="—" value="' + pVal + '">' +
+        '</div>' +
         '<div class="row"><label>მარაგშია (ცალი)</label>' +
           '<span class="stepper"><button type="button" data-step="-1" aria-label="−">−</button>' +
           '<input class="stock-input" type="number" inputmode="numeric" min="0" max="99999" placeholder="—" value="' + sVal + '">' +
@@ -1279,6 +1312,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
         '<div class="row"><label>მალე დაემატება (ცალი)</label>' +
           '<input class="num incoming-input" type="number" inputmode="numeric" min="0" max="99999" placeholder="—" value="' + iVal + '">' +
         '</div>' +
+        '<div class="err row-err" hidden></div>' +
         '<button class="btn" type="button" data-save>შენახვა</button>' +
         '<span class="saved" hidden>შენახულია ✓</span>' +
       '</div>';
@@ -1353,12 +1387,31 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
     if (saveBtn) {
       var row2 = saveBtn.closest('[data-row]');
       var slug = row2.getAttribute('data-row');
+      var errBox = row2.querySelector('.row-err');
+      if (errBox) errBox.hidden = true;
       var sVal = row2.querySelector('.stock-input').value.trim();
       var iVal = row2.querySelector('.incoming-input').value.trim();
       var stock = sVal === '' ? null : parseInt(sVal, 10);
       var incoming = iVal === '' ? null : parseInt(iVal, 10);
+      var pInput = row2.querySelector('.price-input');
+      var pVal = pInput ? pInput.value.trim() : '';
+      // Empty price = untouched (prices data never loaded): only stock is saved.
+      var price = pVal === '' ? null : parseInt(pVal, 10);
+      var id = 'prod-' + slug;
+      var cur = stockPrices[id];
       if ((stock !== null && (isNaN(stock) || stock < 0 || stock > 99999)) ||
           (incoming !== null && (isNaN(incoming) || incoming < 0 || incoming > 99999))) {
+        if (errBox) { errBox.textContent = 'რაოდენობა უნდა იყოს მთელი რიცხვი 0–99999 ან ცარიელი.'; errBox.hidden = false; }
+        return;
+      }
+      if (price !== null && (isNaN(price) || price < 0 || price > 99999)) {
+        if (errBox) { errBox.textContent = 'ფასი უნდა იყოს მთელი რიცხვი 0–99999.'; errBox.hidden = false; }
+        return;
+      }
+      if (price !== null && !cur) {
+        // A price was typed but the current price/sale price is unknown:
+        // sending it blind could wipe a discount. Reload the page instead.
+        if (errBox) { errBox.textContent = 'ფასები ვერ ჩაიტვირთა. გვერდი განაახლეთ და სცადეთ თავიდან.'; errBox.hidden = false; }
         return;
       }
       saveBtn.disabled = true;
@@ -1367,13 +1420,35 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ slug: slug, stock: stock, incoming: incoming })
       }).then(function (res) {
-        saveBtn.disabled = false;
         if (!res.ok) throw new Error('save');
+        if (price === null || (cur && price === cur.price)) return null;
+        // Same endpoint the Prices tab uses; the current sale price is
+        // sent back so saving a price never wipes a discount.
+        return fetch('/api/admin/prices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: id, price: price, sale_price: (cur.salePrice === undefined ? null : cur.salePrice) })
+        }).then(function (res2) {
+          if (!res2.ok) return res2.json().then(function (d) { throw new Error((d && d.error) || 'price'); });
+          return res2.json();
+        }).then(function (data) {
+          stockPrices[id] = { price: price, salePrice: (data && data.salePrice !== undefined) ? data.salePrice : cur.salePrice };
+          catalogLoaded = false;
+          pricesLoaded = false;
+        });
+      }).then(function () {
+        saveBtn.disabled = false;
         var saved = row2.querySelector('.saved');
         saved.hidden = false;
         setTimeout(function () { saved.hidden = true; }, 2000);
-      }).catch(function () {
+      }).catch(function (e) {
         saveBtn.disabled = false;
+        if (errBox) {
+          errBox.textContent = (e && e.message && e.message !== 'save' && e.message !== 'price')
+            ? e.message
+            : 'ვერ შეინახა. სცადეთ თავიდან.';
+          errBox.hidden = false;
+        }
       });
     }
   });
@@ -1450,6 +1525,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       if (on) btns[keys[i]].classList.add('active'); else btns[keys[i]].classList.remove('active');
       tabs[keys[i]].hidden = !on;
     }
+    if (which === 'stock') { loadStockPrices(); }
     if (which === 'calc') { loadCatalog(); loadQuotes(); }
     if (which === 'prices') { loadPrices(); }
   }
@@ -1483,9 +1559,9 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       var items = byGroup[groups[gi]];
       for (var ii = 0; ii < items.length; ii++) {
         var item = items[ii];
-        // Static price text only — price editing lives in the Prices tab.
-        // A discounted service shows the struck-through base price, the
-        // sale price, and the computed % label.
+        // Static price text only — price editing lives in the Prices tab
+        // and the stock tab. A discounted service shows the struck-through
+        // base price, the sale price, and the computed % label.
         var suffix = item.monthly ? '/თვე' : (item.editable ? '-დან' : '');
         var hasDisc = item.salePrice !== null && item.salePrice !== undefined && item.price > 0 && item.salePrice < item.price;
         var priceHtml;
@@ -1536,8 +1612,10 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       if (entry.monthly) monthly += charge * sel[j].qty;
       else once += charge * sel[j].qty;
     }
-    document.getElementById('total-once').textContent = once + '₾';
-    document.getElementById('total-monthly').textContent = monthly + '₾/თვე';
+    var parts = [];
+    if (once > 0) parts.push(once + '₾ ერთჯერადი');
+    if (monthly > 0) parts.push(monthly + '₾/თვე');
+    document.getElementById('total-combined').textContent = parts.length ? parts.join(' + ') : '0₾';
   }
 
   /* The "all three together" bundle and its three parts are mutually

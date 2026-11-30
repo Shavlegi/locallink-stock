@@ -736,6 +736,85 @@ let cookie = null;
   check('admin page still shows all 5 built-in slugs', SLUGS.every((s) => html.includes('data-row="' + s + '"')));
 }
 
+// ---------- stock tab: price editing (same /api/admin/prices endpoint) ----------
+// Simulates the stock card's single save: POST /api/admin/stock for the
+// counts, then POST /api/admin/prices for the price (with the current
+// sale_price sent back so a discount is never wiped).
+{
+  const auth = { Cookie: cookie };
+  const jsonHeaders = { 'Content-Type': 'application/json', ...auth };
+
+  // Built-in product: stock + price saved together, visible everywhere.
+  const st = await req('POST', '/api/admin/stock', { ip: '10.0.0.70', headers: jsonHeaders, body: { slug: 'nfc-stand', stock: 12, incoming: 3 } });
+  check('stock flow: stock save 200', st.status === 200, 'status=' + st.status);
+  const pr = await req('POST', '/api/admin/prices', { ip: '10.0.0.70', headers: jsonHeaders, body: { id: 'prod-nfc-stand', price: 55, sale_price: null } });
+  const prData = await pr.json();
+  check('stock flow: built-in price save 200 + overridden', pr.status === 200 && prData.overridden === true && prData.price === 55, JSON.stringify(prData));
+  const ap = await req('GET', '/api/admin/prices', { ip: '10.0.0.70', headers: auth });
+  const apData = await ap.json();
+  const standRow = apData.items.find((i) => i.id === 'prod-nfc-stand');
+  check('stock flow: prices API shows new built-in price', standRow && standRow.price === 55 && standRow.overridden === true && standRow.defaultPrice === 50, JSON.stringify(standRow));
+  const cat = await req('GET', '/api/admin/catalog', { ip: '10.0.0.70', headers: auth });
+  const catData = await cat.json();
+  check('stock flow: catalog shows new built-in price', catData.items.find((i) => i.id === 'prod-nfc-stand').price === 55);
+  const pub = await req('GET', '/api/prices', { ip: '10.0.0.71' });
+  const pubData = await pub.json();
+  check('stock flow: public prices shows new built-in price', pubData.prices['prod-nfc-stand'] === 55, JSON.stringify(pubData.prices));
+  const admS = await req('GET', '/api/admin/stock', { ip: '10.0.0.70', headers: auth });
+  const admSData = await admS.json();
+  check('stock flow: stock counts saved alongside', admSData['nfc-stand'].stock === 12 && admSData['nfc-stand'].incoming === 3, JSON.stringify(admSData['nfc-stand']));
+  const reset = await req('DELETE', '/api/admin/prices/prod-nfc-stand', { ip: '10.0.0.70', headers: auth });
+  const resetData = await reset.json();
+  check('stock flow: reset built-in price to default', reset.status === 200 && resetData.price === 50, JSON.stringify(resetData));
+
+  // Custom product: price edit keeps its creation price as the default.
+  const cpr = await req('POST', '/api/admin/prices', { ip: '10.0.0.70', headers: jsonHeaders, body: { id: 'prod-nfc-stikeri-mtsvane', price: 25, sale_price: null } });
+  check('stock flow: custom price save 200', cpr.status === 200 && (await cpr.json()).overridden === true);
+  const ap2 = await req('GET', '/api/admin/prices', { ip: '10.0.0.70', headers: auth });
+  const ap2Data = await ap2.json();
+  const customRow = ap2Data.items.find((i) => i.id === 'prod-nfc-stikeri-mtsvane');
+  check('stock flow: prices API shows new custom price', customRow && customRow.price === 25 && customRow.defaultPrice === 18 && customRow.overridden === true, JSON.stringify(customRow));
+  const qC = await req('POST', '/api/admin/quotes', { ip: '10.0.0.70', headers: jsonHeaders, body: { first_name: 'T', items: [{ id: 'prod-nfc-stikeri-mtsvane', qty: 1 }] } });
+  const qCData = await qC.json();
+  check('stock flow: quote charges new custom price', qC.status === 200 && qCData.total_once === 25, JSON.stringify(qCData));
+  const creset = await req('DELETE', '/api/admin/prices/prod-nfc-stikeri-mtsvane', { ip: '10.0.0.70', headers: auth });
+  check('stock flow: reset custom price to base', creset.status === 200 && (await creset.json()).price === 18);
+
+  // Invalid prices are rejected and change nothing.
+  const neg = await req('POST', '/api/admin/prices', { ip: '10.0.0.70', headers: jsonHeaders, body: { id: 'prod-nfc-stand', price: -1 } });
+  check('stock flow: negative price rejected', neg.status === 400);
+  const big = await req('POST', '/api/admin/prices', { ip: '10.0.0.70', headers: jsonHeaders, body: { id: 'prod-nfc-stand', price: 100000 } });
+  check('stock flow: price > 99999 rejected', big.status === 400);
+  const frac = await req('POST', '/api/admin/prices', { ip: '10.0.0.70', headers: jsonHeaders, body: { id: 'prod-nfc-stand', price: 55.5 } });
+  check('stock flow: fractional price rejected', frac.status === 400);
+  const ap3 = await req('GET', '/api/admin/prices', { ip: '10.0.0.70', headers: auth });
+  const ap3Data = await ap3.json();
+  check('stock flow: rejected saves leave price at default', ap3Data.items.find((i) => i.id === 'prod-nfc-stand').price === 50);
+
+  // A discount survives a stock-tab price save that sends the sale price back.
+  const disc = await req('POST', '/api/admin/prices', { ip: '10.0.0.70', headers: jsonHeaders, body: { id: 'prod-nfc-stand', price: 55, sale_price: 40 } });
+  const discData = await disc.json();
+  check('stock flow: discount set', disc.status === 200 && discData.salePrice === 40 && discData.discountPct === 27, JSON.stringify(discData));
+  const keep = await req('POST', '/api/admin/prices', { ip: '10.0.0.70', headers: jsonHeaders, body: { id: 'prod-nfc-stand', price: 60, sale_price: 40 } });
+  check('stock flow: price save with sale price kept', keep.status === 200 && (await keep.json()).price === 60);
+  const ap4 = await req('GET', '/api/admin/prices', { ip: '10.0.0.70', headers: auth });
+  const ap4Data = await ap4.json();
+  const discRow = ap4Data.items.find((i) => i.id === 'prod-nfc-stand');
+  check('stock flow: discount preserved after price change', discRow && discRow.price === 60 && discRow.salePrice === 40 && discRow.discountPct === 33, JSON.stringify(discRow));
+  const qD = await req('POST', '/api/admin/quotes', { ip: '10.0.0.70', headers: jsonHeaders, body: { first_name: 'T', items: [{ id: 'prod-nfc-stand', qty: 1 }] } });
+  const qDData = await qD.json();
+  check('stock flow: quote charges sale price after edit', qD.status === 200 && qDData.total_once === 40, JSON.stringify(qDData));
+  const dreset = await req('DELETE', '/api/admin/prices/prod-nfc-stand', { ip: '10.0.0.70', headers: auth });
+  const dresetData = await dreset.json();
+  check('stock flow: reset clears price + discount', dreset.status === 200 && dresetData.price === 50 && dresetData.salePrice === null, JSON.stringify(dresetData));
+
+  // Admin page: single combined totals box + price inputs on stock cards.
+  const page = await req('GET', '/admin');
+  const html = await page.text();
+  check('totals merge: single combined box', html.includes('id="total-combined"') && !html.includes('id="total-once"') && !html.includes('id="total-monthly"'));
+  check('stock cards have price inputs', html.includes('price-input') && html.includes('ფასი (₾)') && html.includes('row-err') && html.includes('loadStockPrices'));
+}
+
 // ---------- logout ----------
 {
   const out = await req('POST', '/api/admin/logout', { ip: '10.0.0.6', headers: { Cookie: cookie } });
