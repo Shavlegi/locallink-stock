@@ -821,13 +821,36 @@ let cookie = null;
   const page = await req('GET', '/admin');
   const html = await page.text();
   check('receipt: copy button in admin page', html.includes('data-copy-receipt') && html.includes('ქვითრის კოპირება'));
-  check('receipt: builder + phone + due wording', html.includes('receiptText') && html.includes("RECEIPT_PHONE = '597 777 619'") && html.includes('გადასახდელია') && !html.includes('გადახდილია'));
+  check('receipt: builder + phone + site + due wording', html.includes('receiptText') && html.includes("RECEIPT_PHONE = '597 777 619'") && html.includes("RECEIPT_SITE = 'https://locallink.store'") && html.includes('გადასახდელია') && !html.includes('გადახდილია'));
   check('receipt: copy wiring present', html.includes('[data-copy-receipt]') && html.includes('navigator.clipboard.writeText') && html.includes("execCommand('copy')") && html.includes('დაკოპირდა'));
   // The inline <script> lives inside a JS template literal: no backticks, no ${ }.
   const scriptStart = html.indexOf('<script>');
   const scriptEnd = html.indexOf('</script>', scriptStart);
   const inlineScript = scriptStart >= 0 && scriptEnd > scriptStart ? html.slice(scriptStart + 8, scriptEnd) : '';
   check('receipt: inline script has no backticks or ${ }', inlineScript.length > 0 && !inlineScript.includes('`') && !inlineScript.includes('${'));
+
+  // Seed the effective prices the v2 receipt reads (same values as live
+  // admin: bundle parts 15/30/50, bundle base 95 → sale 49, sticker
+  // base 25 → sale 15), then fetch the effective catalog the receipt
+  // builder reads — the vm tests below run against that real data.
+  const authR = { Cookie: cookie };
+  const jsonR = { 'Content-Type': 'application/json', ...authR };
+  const seed = [
+    { id: 'gbp-create', price: 15 },
+    { id: 'gbp-fill', price: 30 },
+    { id: 'gbp-verify', price: 50 },
+    { id: 'gbp-all', price: 95, sale_price: 49 },
+    { id: 'prod-sticker-black', price: 25, sale_price: 15 },
+  ];
+  for (const s of seed) {
+    const r = await req('POST', '/api/admin/prices', { ip: '10.0.0.60', headers: jsonR, body: s });
+    if (r.status !== 200) check('receipt v2: seed ' + s.id, false, 'status ' + r.status);
+  }
+  const catRes = await req('GET', '/api/admin/catalog', { ip: '10.0.0.60', headers: authR });
+  const catData = await catRes.json();
+  const catById = {};
+  for (const it of catData.items || []) catById[it.id] = it;
+  check('receipt v2: seeded catalog is effective', catById['gbp-create'] && catById['gbp-create'].price === 15 && catById['gbp-fill'].price === 30 && catById['gbp-verify'].price === 50 && catById['gbp-all'].price === 95 && catById['gbp-all'].salePrice === 49 && catById['prod-sticker-black'].price === 25 && catById['prod-sticker-black'].salePrice === 15, JSON.stringify(catData.items));
 
   // Extract the pure receipt functions from the inline script and run them
   // in a vm with a minimal DOM stub, then verify exact receipt text.
@@ -843,6 +866,8 @@ let cookie = null;
     return null;
   }
   const phoneLine = (html.match(/var RECEIPT_PHONE = '[^']+';/) || [null])[0];
+  const siteLine = (html.match(/var RECEIPT_SITE = '[^']+';/) || [null])[0];
+  const gbpPartsLine = (html.match(/var GBP_PARTS = \[[^\]]+\];/) || [null])[0];
   const box = { innerHTML: '' };
   const sandbox = {
     document: {
@@ -853,17 +878,18 @@ let cookie = null;
     console,
   };
   vm.createContext(sandbox);
-  const fns = ['escHtml', 'receiptDate', 'receiptText', 'renderQuotes'].map((n) => extractFn(inlineScript, n));
-  check('receipt: functions extractable from admin page', fns.every((f) => f !== null) && phoneLine !== null);
-  if (fns.every((f) => f !== null) && phoneLine !== null) {
-    vm.runInContext(phoneLine + '\nvar quotesById = {};\n' + fns.join('\n'), sandbox);
+  const fns = ['escHtml', 'receiptDate', 'catalogEntry', 'receiptPct', 'receiptItemLine', 'bundleLines', 'receiptText', 'renderQuotes'].map((n) => extractFn(inlineScript, n));
+  check('receipt: functions extractable from admin page', fns.every((f) => f !== null) && phoneLine !== null && siteLine !== null && gbpPartsLine !== null);
+  if (fns.every((f) => f !== null) && phoneLine !== null && siteLine !== null && gbpPartsLine !== null) {
+    vm.runInContext(phoneLine + '\n' + siteLine + '\n' + gbpPartsLine + '\nvar quotesById = {};\nvar catalog = null;\n' + fns.join('\n'), sandbox);
     const beka = {
       id: 7, first_name: 'ბექა', last_name: 'ქურციკიძე', phone: '555421455', note: '',
       items: [{ id: 'gbp-all', name: 'სამივე ერთად', qty: 1, price: 49, monthly: false }],
       total_once: 49, total_monthly: 0, created_at: new Date(2026, 10, 30, 17, 54, 28).getTime(),
     };
-    const bekaText = vm.runInContext('receiptText(' + JSON.stringify(beka) + ')', sandbox);
-    const bekaExpected = [
+    // No catalog loaded yet: the bundle falls back to the plain single line.
+    const bekaFallback = vm.runInContext('receiptText(' + JSON.stringify(beka) + ')', sandbox);
+    const bekaFallbackExpected = [
       'Local Link — ქვითარი',
       'მომხმარებელი: ბექა ქურციკიძე',
       'თარიღი: 30.11.2026',
@@ -874,9 +900,61 @@ let cookie = null;
       'გადასახდელია: 49₾',
       'მადლობა!',
       'Local Link · ტელ: 597 777 619',
+      'https://locallink.store',
     ].join('\n');
-    check('receipt: Beka one-time order exact text', bekaText === bekaExpected, JSON.stringify(bekaText));
+    check('receipt v2: bundle falls back to plain line without catalog', bekaFallback === bekaFallbackExpected, JSON.stringify(bekaFallback));
+
+    // Load the effective catalog: the expanded receipt applies from here.
+    vm.runInContext('catalog = ' + JSON.stringify(catData.items) + ';', sandbox);
+    const bekaText = vm.runInContext('receiptText(' + JSON.stringify(beka) + ')', sandbox);
+    const bekaExpected = [
+      'Local Link — ქვითარი',
+      'მომხმარებელი: ბექა ქურციკიძე',
+      'თარიღი: 30.11.2026',
+      '------------------------------',
+      'პროფილის შექმნა — 15₾',
+      'სრულად შევსება — 30₾',
+      'ვერიფიკაციის მოთხოვნის გამზადება — 50₾',
+      'სამივე ერთად × 1 — 95₾ → 49₾ (ფასდაკლება: −46₾, −48%)',
+      '------------------------------',
+      'ჯამი: 49₾',
+      'გადასახდელია: 49₾',
+      'მადლობა!',
+      'Local Link · ტელ: 597 777 619',
+      'https://locallink.store',
+    ].join('\n');
+    check('receipt v2: Beka bundle expands with discount, totals stay charged', bekaText === bekaExpected, JSON.stringify(bekaText));
     check('receipt: never says paid', !bekaText.includes('გადახდილია'));
+    check('receipt: site link is the last line', bekaText.endsWith('\nhttps://locallink.store'));
+
+    const sticker = {
+      id: 10, first_name: 'ანა', last_name: '', phone: '', note: '',
+      items: [{ id: 'prod-sticker-black', name: 'NFC სტიკერი — შავი', qty: 2, price: 15, monthly: false }],
+      total_once: 30, total_monthly: 0, created_at: new Date(2026, 10, 30, 12, 0, 0).getTime(),
+    };
+    const stickerText = vm.runInContext('receiptText(' + JSON.stringify(sticker) + ')', sandbox);
+    const stickerExpected = [
+      'Local Link — ქვითარი',
+      'მომხმარებელი: ანა',
+      'თარიღი: 30.11.2026',
+      '------------------------------',
+      'NFC სტიკერი — შავი × 2 — 50₾ → 30₾ (ფასდაკლება: −20₾, −40%)',
+      '------------------------------',
+      'ჯამი: 30₾',
+      'გადასახდელია: 30₾',
+      'მადლობა!',
+      'Local Link · ტელ: 597 777 619',
+      'https://locallink.store',
+    ].join('\n');
+    check('receipt v2: non-bundle discounted item shows base → sale', stickerText === stickerExpected, JSON.stringify(stickerText));
+
+    const beka2 = {
+      id: 11, first_name: 'ბექა', last_name: 'ქურციკიძე', phone: '555421455', note: '',
+      items: [{ id: 'gbp-all', name: 'სამივე ერთად', qty: 2, price: 49, monthly: false }],
+      total_once: 98, total_monthly: 0, created_at: new Date(2026, 10, 30, 17, 54, 28).getTime(),
+    };
+    const beka2Text = vm.runInContext('receiptText(' + JSON.stringify(beka2) + ')', sandbox);
+    check('receipt v2: bundle qty 2 scales components + discount', beka2Text.includes('პროფილის შექმნა × 2 — 30₾') && beka2Text.includes('სრულად შევსება × 2 — 60₾') && beka2Text.includes('ვერიფიკაციის მოთხოვნის გამზადება × 2 — 100₾') && beka2Text.includes('სამივე ერთად × 2 — 190₾ → 98₾ (ფასდაკლება: −92₾, −48%)') && beka2Text.includes('ჯამი: 98₾') && beka2Text.includes('გადასახდელია: 98₾'), JSON.stringify(beka2Text));
 
     const mixed = {
       id: 8, first_name: 'ნიკა', last_name: '', phone: '', note: '',
@@ -887,7 +965,23 @@ let cookie = null;
       total_once: 20, total_monthly: 25, created_at: new Date(2026, 10, 30, 12, 0, 0).getTime(),
     };
     const mixedText = vm.runInContext('receiptText(' + JSON.stringify(mixed) + ')', sandbox);
-    check('receipt: mixed order shows both totals + combined due', mixedText.includes('ლოგო × 2 — 20₾') && mixedText.includes('საიტის მოვლა × 1 — 25₾/თვე') && mixedText.includes('ერთჯერადი: 20₾') && mixedText.includes('ყოველთვიური: 25₾/თვე') && mixedText.includes('ჯამი: 20₾ ერთჯერადი + 25₾/თვე') && mixedText.includes('გადასახდელია: 20₾ ერთჯერადი + 25₾/თვე'), JSON.stringify(mixedText));
+    const mixedExpected = [
+      'Local Link — ქვითარი',
+      'მომხმარებელი: ნიკა',
+      'თარიღი: 30.11.2026',
+      '------------------------------',
+      'ლოგო × 2 — 20₾',
+      'საიტის მოვლა × 1 — 25₾/თვე',
+      '------------------------------',
+      'ერთჯერადი: 20₾',
+      'ყოველთვიური: 25₾/თვე',
+      'ჯამი: 20₾ ერთჯერადი + 25₾/თვე',
+      'გადასახდელია: 20₾ ერთჯერადი + 25₾/თვე',
+      'მადლობა!',
+      'Local Link · ტელ: 597 777 619',
+      'https://locallink.store',
+    ].join('\n');
+    check('receipt v2: non-discounted order unchanged except site link', mixedText === mixedExpected, JSON.stringify(mixedText));
 
     const monthlyOnly = {
       id: 9, first_name: 'გიო', last_name: '', phone: '', note: '',
@@ -895,11 +989,26 @@ let cookie = null;
       total_once: 0, total_monthly: 25, created_at: new Date(2026, 10, 30, 12, 0, 0).getTime(),
     };
     const monthlyText = vm.runInContext('receiptText(' + JSON.stringify(monthlyOnly) + ')', sandbox);
-    check('receipt: monthly-only order keeps /თვე on total', monthlyText.includes('ჯამი: 25₾/თვე') && monthlyText.includes('გადასახდელია: 25₾/თვე') && !monthlyText.includes('ერთჯერადი:'), JSON.stringify(monthlyText));
+    const monthlyExpected = [
+      'Local Link — ქვითარი',
+      'მომხმარებელი: გიო',
+      'თარიღი: 30.11.2026',
+      '------------------------------',
+      'საიტის მოვლა × 1 — 25₾/თვე',
+      '------------------------------',
+      'ჯამი: 25₾/თვე',
+      'გადასახდელია: 25₾/თვე',
+      'მადლობა!',
+      'Local Link · ტელ: 597 777 619',
+      'https://locallink.store',
+    ].join('\n');
+    check('receipt v2: monthly-only order exact text', monthlyText === monthlyExpected, JSON.stringify(monthlyText));
 
     vm.runInContext('renderQuotes([' + JSON.stringify(beka) + '])', sandbox);
     check('receipt: rendered card has copy + delete buttons', box.innerHTML.includes('data-copy-receipt="7"') && box.innerHTML.includes('ქვითრის კოპირება') && box.innerHTML.includes('data-del-quote="7"') && box.innerHTML.includes('ბექა ქურციკიძე'));
   }
+  // Clean up the seeded prices so later blocks see empty maps.
+  for (const s of seed) await req('DELETE', '/api/admin/prices/' + s.id, { ip: '10.0.0.60', headers: authR });
 }
 
 // ---------- logout ----------

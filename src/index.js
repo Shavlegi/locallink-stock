@@ -1508,6 +1508,9 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
   /* Local Link contact phone, as printed on receipts — same number as the
      shop (PHONE_DISPLAY in locallink-shop/app.js). */
   var RECEIPT_PHONE = '597 777 619';
+  /* Shop site, printed as the last line of every receipt — same URL as
+     the shop (SITE_URL in locallink-shop/app.js). */
+  var RECEIPT_SITE = 'https://locallink.store';
 
   function escHtml(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -1689,16 +1692,83 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
     box.innerHTML = out;
   }
 
-  /* Receipt text for one saved quote card. Pure function of the quote —
-     the quotes table has no paid/status field, so every receipt says
-     "გადასახდელია" (cash is taken on completion). Date is formatted
-     manually (dd.mm.yyyy) so it is identical in every runtime. */
+  /* Receipt text for one saved quote card. Pure function of the quote
+     plus the loaded effective catalog (loadCatalog, same data as the
+     calculator) — when the catalog has not loaded, receipts fall back
+     to the plain single-line format. The quotes table has no paid/status
+     field, so every receipt says "გადასახდელია" (cash is taken on
+     completion). Date is formatted manually (dd.mm.yyyy) so it is
+     identical in every runtime. */
   function receiptDate(ts) {
     var d = new Date(ts);
     var dd = d.getDate();
     var mm = d.getMonth() + 1;
     var yy = d.getFullYear();
     return (dd < 10 ? '0' + dd : '' + dd) + '.' + (mm < 10 ? '0' + mm : '' + mm) + '.' + yy;
+  }
+
+  /* Effective catalog lookup for receipts. */
+  function catalogEntry(id) {
+    if (!catalog) return null;
+    for (var i = 0; i < catalog.length; i++) if (catalog[i].id === id) return catalog[i];
+    return null;
+  }
+
+  /* Whole-percent discount, same rounding as the server's discountPctFor. */
+  function receiptPct(base, sale) {
+    if (!base || base <= 0 || sale < 0 || sale >= base) return null;
+    var pct = Math.round((base - sale) / base * 100);
+    return pct < 1 ? null : pct;
+  }
+
+  /* One receipt line for an ordinary item. When the charged price is
+     below the item's effective base price, the line shows base → sale
+     and the discount (amount and %). Without a catalog entry or a
+     discount, the plain single-price line, exactly as before. */
+  function receiptItemLine(it) {
+    var qty = it.qty || 1;
+    var charged = it.price * qty;
+    var suffix = it.monthly ? '/თვე' : '';
+    var entry = catalogEntry(it.id);
+    var pct = entry ? receiptPct(entry.price, it.price) : null;
+    if (!entry || pct === null) {
+      return it.name + ' × ' + qty + ' — ' + charged + '₾' + suffix;
+    }
+    var base = entry.price * qty;
+    return it.name + ' × ' + qty + ' — ' + base + '₾ → ' + charged + '₾ (ფასდაკლება: −' + (base - charged) + '₾, −' + pct + '%)' + suffix;
+  }
+
+  /* The "სამივე ერთად" bundle on a receipt: first the three component
+     services with their effective prices, then the bundle line itself
+     with base (sum of the components) → charged price and the discount.
+     Returns null when a component price is unknown — the caller then
+     falls back to the plain single line. GBP_PARTS is the single source
+     of truth for the bundle's composition (same list as the calculator's
+     bundle-exclusivity rule). */
+  function bundleLines(it) {
+    var qty = it.qty || 1;
+    var parts = [];
+    var base = 0;
+    for (var i = 0; i < GBP_PARTS.length; i++) {
+      var entry = catalogEntry(GBP_PARTS[i]);
+      if (!entry) return null;
+      parts.push(entry);
+      base += entry.price * qty;
+    }
+    var out = [];
+    for (var j = 0; j < parts.length; j++) {
+      var p = parts[j];
+      out.push(p.name + (qty > 1 ? ' × ' + qty : '') + ' — ' + (p.price * qty) + '₾');
+    }
+    var charged = it.price * qty;
+    var pct = receiptPct(base, charged);
+    var suffix = it.monthly ? '/თვე' : '';
+    if (pct === null) {
+      out.push(it.name + ' × ' + qty + ' — ' + charged + '₾' + suffix);
+    } else {
+      out.push(it.name + ' × ' + qty + ' — ' + base + '₾ → ' + charged + '₾ (ფასდაკლება: −' + (base - charged) + '₾, −' + pct + '%)' + suffix);
+    }
+    return out;
   }
 
   function receiptText(q) {
@@ -1710,7 +1780,14 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
     lines.push('------------------------------');
     for (var i = 0; i < q.items.length; i++) {
       var it = q.items[i];
-      lines.push(it.name + ' × ' + it.qty + ' — ' + (it.price * it.qty) + '₾' + (it.monthly ? '/თვე' : ''));
+      if (it.id === 'gbp-all') {
+        var expanded = bundleLines(it);
+        if (expanded) {
+          for (var k = 0; k < expanded.length; k++) lines.push(expanded[k]);
+          continue;
+        }
+      }
+      lines.push(receiptItemLine(it));
     }
     lines.push('------------------------------');
     var once = q.total_once || 0;
@@ -1729,6 +1806,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
     }
     lines.push('მადლობა!');
     lines.push('Local Link · ტელ: ' + RECEIPT_PHONE);
+    lines.push(RECEIPT_SITE);
     /* A backslash-n escape cannot be written here: this script lives inside
        a JS template literal, which would turn it into a real newline and
        break the served page. Newline is char code 10. */
