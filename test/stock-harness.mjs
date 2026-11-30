@@ -3,6 +3,7 @@
 // Run: node test/stock-harness.mjs
 // All secrets here are TEST-ONLY dummies — never use them in production.
 import { DatabaseSync } from 'node:sqlite';
+import vm from 'node:vm';
 import worker from '../src/index.js';
 
 const BASE = 'https://locallink-stock.shao42ia.workers.dev';
@@ -813,6 +814,92 @@ let cookie = null;
   const html = await page.text();
   check('totals merge: single combined box', html.includes('id="total-combined"') && !html.includes('id="total-once"') && !html.includes('id="total-monthly"'));
   check('stock cards have price inputs', html.includes('price-input') && html.includes('ფასი (₾)') && html.includes('row-err') && html.includes('loadStockPrices'));
+}
+
+// ---------- receipt copy button ----------
+{
+  const page = await req('GET', '/admin');
+  const html = await page.text();
+  check('receipt: copy button in admin page', html.includes('data-copy-receipt') && html.includes('ქვითრის კოპირება'));
+  check('receipt: builder + phone + due wording', html.includes('receiptText') && html.includes("RECEIPT_PHONE = '597 777 619'") && html.includes('გადასახდელია') && !html.includes('გადახდილია'));
+  check('receipt: copy wiring present', html.includes('[data-copy-receipt]') && html.includes('navigator.clipboard.writeText') && html.includes("execCommand('copy')") && html.includes('დაკოპირდა'));
+  // The inline <script> lives inside a JS template literal: no backticks, no ${ }.
+  const scriptStart = html.indexOf('<script>');
+  const scriptEnd = html.indexOf('</script>', scriptStart);
+  const inlineScript = scriptStart >= 0 && scriptEnd > scriptStart ? html.slice(scriptStart + 8, scriptEnd) : '';
+  check('receipt: inline script has no backticks or ${ }', inlineScript.length > 0 && !inlineScript.includes('`') && !inlineScript.includes('${'));
+
+  // Extract the pure receipt functions from the inline script and run them
+  // in a vm with a minimal DOM stub, then verify exact receipt text.
+  function extractFn(src, name) {
+    const start = src.indexOf('function ' + name + '(');
+    if (start < 0) return null;
+    let i = src.indexOf('{', start);
+    let depth = 0;
+    for (; i < src.length; i++) {
+      if (src[i] === '{') depth++;
+      else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(start, i + 1); }
+    }
+    return null;
+  }
+  const phoneLine = (html.match(/var RECEIPT_PHONE = '[^']+';/) || [null])[0];
+  const box = { innerHTML: '' };
+  const sandbox = {
+    document: {
+      getElementById: (id) => (id === 'quote-list' ? box : { addEventListener() {} }),
+      createElement: () => ({ style: {}, appendChild() {}, removeChild() {} }),
+      body: { appendChild() {}, removeChild() {} },
+    },
+    console,
+  };
+  vm.createContext(sandbox);
+  const fns = ['escHtml', 'receiptDate', 'receiptText', 'renderQuotes'].map((n) => extractFn(inlineScript, n));
+  check('receipt: functions extractable from admin page', fns.every((f) => f !== null) && phoneLine !== null);
+  if (fns.every((f) => f !== null) && phoneLine !== null) {
+    vm.runInContext(phoneLine + '\nvar quotesById = {};\n' + fns.join('\n'), sandbox);
+    const beka = {
+      id: 7, first_name: 'ბექა', last_name: 'ქურციკიძე', phone: '555421455', note: '',
+      items: [{ id: 'gbp-all', name: 'სამივე ერთად', qty: 1, price: 49, monthly: false }],
+      total_once: 49, total_monthly: 0, created_at: new Date(2026, 10, 30, 17, 54, 28).getTime(),
+    };
+    const bekaText = vm.runInContext('receiptText(' + JSON.stringify(beka) + ')', sandbox);
+    const bekaExpected = [
+      'Local Link — ქვითარი',
+      'მომხმარებელი: ბექა ქურციკიძე',
+      'თარიღი: 30.11.2026',
+      '------------------------------',
+      'სამივე ერთად × 1 — 49₾',
+      '------------------------------',
+      'ჯამი: 49₾',
+      'გადასახდელია: 49₾',
+      'მადლობა!',
+      'Local Link · ტელ: 597 777 619',
+    ].join('\n');
+    check('receipt: Beka one-time order exact text', bekaText === bekaExpected, JSON.stringify(bekaText));
+    check('receipt: never says paid', !bekaText.includes('გადახდილია'));
+
+    const mixed = {
+      id: 8, first_name: 'ნიკა', last_name: '', phone: '', note: '',
+      items: [
+        { id: 'logo', name: 'ლოგო', qty: 2, price: 10, monthly: false },
+        { id: 'm-care', name: 'საიტის მოვლა', qty: 1, price: 25, monthly: true },
+      ],
+      total_once: 20, total_monthly: 25, created_at: new Date(2026, 10, 30, 12, 0, 0).getTime(),
+    };
+    const mixedText = vm.runInContext('receiptText(' + JSON.stringify(mixed) + ')', sandbox);
+    check('receipt: mixed order shows both totals + combined due', mixedText.includes('ლოგო × 2 — 20₾') && mixedText.includes('საიტის მოვლა × 1 — 25₾/თვე') && mixedText.includes('ერთჯერადი: 20₾') && mixedText.includes('ყოველთვიური: 25₾/თვე') && mixedText.includes('ჯამი: 20₾ ერთჯერადი + 25₾/თვე') && mixedText.includes('გადასახდელია: 20₾ ერთჯერადი + 25₾/თვე'), JSON.stringify(mixedText));
+
+    const monthlyOnly = {
+      id: 9, first_name: 'გიო', last_name: '', phone: '', note: '',
+      items: [{ id: 'm-care', name: 'საიტის მოვლა', qty: 1, price: 25, monthly: true }],
+      total_once: 0, total_monthly: 25, created_at: new Date(2026, 10, 30, 12, 0, 0).getTime(),
+    };
+    const monthlyText = vm.runInContext('receiptText(' + JSON.stringify(monthlyOnly) + ')', sandbox);
+    check('receipt: monthly-only order keeps /თვე on total', monthlyText.includes('ჯამი: 25₾/თვე') && monthlyText.includes('გადასახდელია: 25₾/თვე') && !monthlyText.includes('ერთჯერადი:'), JSON.stringify(monthlyText));
+
+    vm.runInContext('renderQuotes([' + JSON.stringify(beka) + '])', sandbox);
+    check('receipt: rendered card has copy + delete buttons', box.innerHTML.includes('data-copy-receipt="7"') && box.innerHTML.includes('ქვითრის კოპირება') && box.innerHTML.includes('data-del-quote="7"') && box.innerHTML.includes('ბექა ქურციკიძე'));
+  }
 }
 
 // ---------- logout ----------

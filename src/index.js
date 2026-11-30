@@ -1148,6 +1148,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
 .quote-items li:first-child{border-top:0}
 .quote-total{font-weight:700;font-size:15px;margin-bottom:12px}
 .quote-date{color:var(--muted);font-size:12px;white-space:nowrap}
+.quote-actions{display:flex;gap:10px;flex-wrap:wrap}
 .btn-danger{background:#E5484D;border-color:#E5484D;color:#fff}
 .price-group{margin-bottom:18px}
 .price-group h3{font-size:13px;margin:0 0 4px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
@@ -1503,6 +1504,10 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
   var catalog = null;
   var catalogLoaded = false;
   var quotesLoaded = false;
+  var quotesById = {};
+  /* Local Link contact phone, as printed on receipts — same number as the
+     shop (PHONE_DISPLAY in locallink-shop/app.js). */
+  var RECEIPT_PHONE = '597 777 619';
 
   function escHtml(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -1659,9 +1664,11 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
   function renderQuotes(quotes) {
     var box = document.getElementById('quote-list');
     if (!quotes.length) { box.innerHTML = '<p class="sub">შენახული ბარათები არ არის.</p>'; return; }
+    quotesById = {};
     var out = '';
     for (var i = 0; i < quotes.length; i++) {
       var q = quotes[i];
+      quotesById[q.id] = q;
       var fullName = q.first_name + (q.last_name ? ' ' + q.last_name : '');
       var when = new Date(q.created_at).toLocaleString('ka-GE');
       out += '<div class="card"><div class="quote-head"><h2>' + escHtml(fullName) + '</h2><span class="quote-date">' + when + '</span></div>';
@@ -1677,9 +1684,94 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       if (q.total_once > 0) totals.push('ერთჯერადი: ' + q.total_once + '₾');
       if (q.total_monthly > 0) totals.push('ყოველთვიური: ' + q.total_monthly + '₾/თვე');
       out += '<p class="quote-total">' + totals.join(' · ') + '</p>';
-      out += '<button class="btn btn-danger" type="button" data-del-quote="' + q.id + '">წაშლა</button></div>';
+      out += '<div class="quote-actions"><button class="btn btn-outline" type="button" data-copy-receipt="' + q.id + '">ქვითრის კოპირება</button><button class="btn btn-danger" type="button" data-del-quote="' + q.id + '">წაშლა</button></div></div>';
     }
     box.innerHTML = out;
+  }
+
+  /* Receipt text for one saved quote card. Pure function of the quote —
+     the quotes table has no paid/status field, so every receipt says
+     "გადასახდელია" (cash is taken on completion). Date is formatted
+     manually (dd.mm.yyyy) so it is identical in every runtime. */
+  function receiptDate(ts) {
+    var d = new Date(ts);
+    var dd = d.getDate();
+    var mm = d.getMonth() + 1;
+    var yy = d.getFullYear();
+    return (dd < 10 ? '0' + dd : '' + dd) + '.' + (mm < 10 ? '0' + mm : '' + mm) + '.' + yy;
+  }
+
+  function receiptText(q) {
+    var name = q.first_name + (q.last_name ? ' ' + q.last_name : '');
+    var lines = [];
+    lines.push('Local Link — ქვითარი');
+    lines.push('მომხმარებელი: ' + name);
+    lines.push('თარიღი: ' + receiptDate(q.created_at));
+    lines.push('------------------------------');
+    for (var i = 0; i < q.items.length; i++) {
+      var it = q.items[i];
+      lines.push(it.name + ' × ' + it.qty + ' — ' + (it.price * it.qty) + '₾' + (it.monthly ? '/თვე' : ''));
+    }
+    lines.push('------------------------------');
+    var once = q.total_once || 0;
+    var monthly = q.total_monthly || 0;
+    if (once > 0 && monthly > 0) {
+      lines.push('ერთჯერადი: ' + once + '₾');
+      lines.push('ყოველთვიური: ' + monthly + '₾/თვე');
+      lines.push('ჯამი: ' + once + '₾ ერთჯერადი + ' + monthly + '₾/თვე');
+      lines.push('გადასახდელია: ' + once + '₾ ერთჯერადი + ' + monthly + '₾/თვე');
+    } else if (once > 0) {
+      lines.push('ჯამი: ' + once + '₾');
+      lines.push('გადასახდელია: ' + once + '₾');
+    } else {
+      lines.push('ჯამი: ' + monthly + '₾/თვე');
+      lines.push('გადასახდელია: ' + monthly + '₾/თვე');
+    }
+    lines.push('მადლობა!');
+    lines.push('Local Link · ტელ: ' + RECEIPT_PHONE);
+    /* A backslash-n escape cannot be written here: this script lives inside
+       a JS template literal, which would turn it into a real newline and
+       break the served page. Newline is char code 10. */
+    return lines.join(String.fromCharCode(10));
+  }
+
+  function copyTextFallback(text, done) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+    document.body.removeChild(ta);
+    done(ok);
+  }
+
+  function copyReceipt(btn, q) {
+    var text = receiptText(q);
+    function done(ok) {
+      if (ok) {
+        var label = btn.textContent;
+        btn.textContent = 'დაკოპირდა ✓';
+        btn.disabled = true;
+        setTimeout(function () { btn.textContent = label; btn.disabled = false; }, 2000);
+      } else {
+        var card = btn.closest ? btn.closest('.card') : null;
+        if (!card) return;
+        var err = document.createElement('p');
+        err.className = 'err';
+        err.textContent = 'ქვითარი ვერ დაკოპირდა. სცადეთ თავიდან.';
+        card.appendChild(err);
+        setTimeout(function () { if (err.parentNode) err.parentNode.removeChild(err); }, 3000);
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { copyTextFallback(text, done); });
+    } else {
+      copyTextFallback(text, done);
+    }
   }
 
   document.getElementById('tab-btn-stock').addEventListener('click', function () { switchTab('stock'); });
@@ -1752,6 +1844,12 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
   });
 
   document.getElementById('quote-list').addEventListener('click', function (e) {
+    var copy = e.target.closest ? e.target.closest('[data-copy-receipt]') : null;
+    if (copy) {
+      var q = quotesById[copy.getAttribute('data-copy-receipt')];
+      if (q) copyReceipt(copy, q);
+      return;
+    }
     var del = e.target.closest ? e.target.closest('[data-del-quote]') : null;
     if (!del) return;
     if (!window.confirm('ბარათი წაიშალოს?')) return;
