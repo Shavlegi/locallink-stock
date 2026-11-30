@@ -1,7 +1,8 @@
 # wrangler.toml — locallink-stock (Cloudflare Worker + D1)
 # Stock backend + admin panel for the locallink shop (https://locallink.store/).
 # Same proven pattern as Mini Link: Worker + D1, PBKDF2 admin password,
-# DB-backed sessions, IP-hash rate limiting (raw IPs are never stored).
+# DB-backed sessions, IP-hash rate limiting; visitor rows store the raw
+# IP + city (admin-only, v9), security events store hashes only.
 #
 # SETUP (dashboard, no terminal needed):
 # 1. Cloudflare dashboard -> Workers & Pages -> D1 (Storage) -> Create a

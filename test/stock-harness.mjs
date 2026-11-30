@@ -62,10 +62,13 @@ function check(name, cond, extra) {
   else { failed++; failures.push(name); console.log('  FAIL ' + name + (extra ? ' — ' + extra : '')); }
 }
 
-async function req(method, path, { headers = {}, body = null, ip = '10.0.0.1' } = {}) {
+async function req(method, path, { headers = {}, body = null, ip = '10.0.0.1', cf = null } = {}) {
   const init = { method, headers: { 'CF-Connecting-IP': ip, ...headers } };
   if (body !== null) init.body = typeof body === 'string' ? body : JSON.stringify(body);
-  return worker.fetch(new Request(BASE + path, init), env);
+  const request = new Request(BASE + path, init);
+  // Simulate Cloudflare geo (request.cf) — plain node Requests have none.
+  if (cf) request.cf = cf;
+  return worker.fetch(request, env);
 }
 
 // Same as req() but with an explicit full URL (for http/https redirect tests).
@@ -1324,6 +1327,7 @@ let cookie = null;
   const html0 = await page0.text();
   check('visitors: admin page has visitors tab', html0.includes('tab-btn-visitors') && html0.includes('ვიზიტორები') && html0.includes('/api/admin/visitors') && html0.includes('visitor-list') && html0.includes('vis-today'));
   check('visitors: admin page has note fields', html0.includes('data-admin-note') && html0.includes('data-save-admin-note') && html0.includes('data-save-product-note') && html0.includes('data-note-for') && html0.includes('data-visitor-note') && html0.includes('/api/admin/product-notes'));
+  check('visitors v9: admin page shows IP + city text', html0.includes('IP მისამართი და ქალაქი') && html0.includes('ქალაქი:') && html0.includes('v.city') && html0.includes('v.ip_hash'));
   check('visitors: inline script still has no backticks or ${ }', (() => {
     const s = html0.indexOf('<script>');
     const e2 = html0.indexOf('</script>', s);
@@ -1339,14 +1343,14 @@ let cookie = null;
   const badJson = await req('POST', '/api/visit', { ip: '10.1.0.1', headers: { 'Content-Type': 'application/json' }, body: '{not json' });
   check('visit: malformed JSON 400', badJson.status === 400);
 
-  const v1 = await req('POST', '/api/visit', { ip: '10.1.0.2', headers: { 'Content-Type': 'application/json', 'User-Agent': 'HarnessBrowser/1.0 test agent string' }, body: { client_id: 'a1b2c3d4e5f6a7b8', event: 'load', path: '#/', section: '', lang: 'ka' } });
+  const v1 = await req('POST', '/api/visit', { ip: '10.1.0.2', headers: { 'Content-Type': 'application/json', 'User-Agent': 'HarnessBrowser/1.0 test agent string' }, body: { client_id: 'a1b2c3d4e5f6a7b8', event: 'load', path: '#/', section: '', lang: 'ka' }, cf: { city: 'Tbilisi', country: 'GE' } });
   check('visit: first load 200', v1.status === 200, 'status=' + v1.status);
   const list1 = await req('GET', '/api/admin/visitors', { ip: '10.1.0.2', headers: auth });
   const list1Data = await list1.json();
   check('visit: one visitor after first load', list1.status === 200 && list1Data.visitors.length === 1, JSON.stringify(list1Data).slice(0, 300));
   const vis = list1Data.visitors[0];
   check('visit: row has visit_count 1 + home page', vis.visit_count === 1 && vis.pages && vis.pages['#/'] === 1, JSON.stringify(vis));
-  check('visit: ip is 12-char hash prefix', typeof vis.ip === 'string' && /^[0-9a-f]{12}$/.test(vis.ip), vis.ip);
+  check('visit v9: raw IP + city + country stored on visit', vis.ip === '10.1.0.2' && vis.city === 'Tbilisi' && vis.country === 'GE' && typeof vis.ip_hash === 'string' && /^[0-9a-f]{12}$/.test(vis.ip_hash), JSON.stringify(vis));
   check('visit: totals today/7d/30d = 1', list1Data.totals && list1Data.totals.today === 1 && list1Data.totals.last7 === 1 && list1Data.totals.last30 === 1, JSON.stringify(list1Data.totals));
   check('visit: first/last seen set', Number.isInteger(vis.first_seen) && Number.isInteger(vis.last_seen) && vis.first_seen <= vis.last_seen);
 
@@ -1367,7 +1371,7 @@ let cookie = null;
   const list4 = await req('GET', '/api/admin/visitors', { ip: '10.1.0.2', headers: auth });
   const list4Data = await list4.json();
   check('visit: second client id is a second row', list4Data.visitors.length === 2, 'n=' + list4Data.visitors.length);
-  check('visit: same IP shares the hash prefix', list4Data.visitors.every((v) => v.ip === vis.ip), JSON.stringify(list4Data.visitors.map((v) => v.ip)));
+  check('visit v9: same IP shares raw IP + hash prefix', list4Data.visitors.every((v) => v.ip === '10.1.0.2' && v.ip_hash === vis.ip_hash), JSON.stringify(list4Data.visitors.map((v) => v.ip + '/' + v.ip_hash)));
 
   // No client id: the IP hash itself is the key.
   await req('POST', '/api/visit', { ip: '10.1.0.3', headers: { 'Content-Type': 'application/json' }, body: { event: 'load', path: '#/', section: '', lang: 'ka' } });
@@ -1382,17 +1386,29 @@ let cookie = null;
   const list6 = await req('GET', '/api/admin/visitors', { ip: '10.1.0.9', headers: auth });
   const list6Data = await list6.json();
   const newRow = list6Data.visitors.find((v) => v.pages['#/'] === 1 && v.visit_count === 1);
-  check('visit: different IP has a different hash prefix', !!newRow && newRow.ip !== vis.ip, newRow && newRow.ip);
-  const storedHashes = db.prepare('SELECT ip_hash FROM visitors').all();
-  check('visit: DB stores 64-hex hashes only, no raw IP', storedHashes.length > 0 && storedHashes.every((r) => /^[0-9a-f]{64}$/.test(r.ip_hash)) && storedHashes.every((r) => !r.ip_hash.includes('10.1.0')), 'rows=' + storedHashes.length);
+  check('visit: different IP has a different hash prefix', !!newRow && newRow.ip_hash !== vis.ip_hash, newRow && newRow.ip_hash);
+  const storedRows = db.prepare('SELECT ip_hash, ip, city, country FROM visitors').all();
+  check('visit v9: DB stores raw IP + city, ip_hash still 64-hex', storedRows.length > 0 && storedRows.every((r) => /^[0-9a-f]{64}$/.test(r.ip_hash)) && storedRows.some((r) => r.ip === '10.1.0.2' && r.city === 'Tbilisi' && r.country === 'GE'), 'rows=' + storedRows.length);
   const storedIds = db.prepare('SELECT id FROM visitors').all();
   check('visit: visitor ids never contain a raw IP', storedIds.every((r) => !String(r.id).includes('10.1.0')), 'ids=' + storedIds.length);
+
+  // v9: a repeat visit from a different IP/city updates the stored IP + city.
+  await req('POST', '/api/visit', { ip: '10.1.0.77', headers: { 'Content-Type': 'application/json' }, body: { client_id: 'a1b2c3d4e5f6a7b8', event: 'load', path: '#/', section: '', lang: 'ka' }, cf: { city: 'Batumi', country: 'GE' } });
+  const list7 = await req('GET', '/api/admin/visitors', { ip: '10.1.0.77', headers: auth });
+  const vis7 = (await list7.json()).visitors.find((v) => v.id === 'a1b2c3d4e5f6a7b8');
+  check('visit v9: repeat visit from new IP updates stored IP + city', !!vis7 && vis7.ip === '10.1.0.77' && vis7.city === 'Batumi' && vis7.country === 'GE' && vis7.visit_count === 3, JSON.stringify(vis7));
 
   // Prune: a row older than 90 days disappears on the next write.
   db.prepare("INSERT INTO visitors (id, ip_hash, ua, first_seen, last_seen, visit_count, pages, note) VALUES ('oldvisitor0000001', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '', ?, ?, 5, '{}', '')").run(Date.now() - 100 * 24 * 60 * 60 * 1000, Date.now() - 91 * 24 * 60 * 60 * 1000);
   await req('POST', '/api/visit', { ip: '10.1.0.4', headers: { 'Content-Type': 'application/json' }, body: { client_id: 'd4d4d4d4e4e4f4f4', event: 'load', path: '#/', section: '', lang: 'ka' } });
   const oldGone = db.prepare("SELECT COUNT(*) AS n FROM visitors WHERE id = 'oldvisitor0000001'").get().n;
   check('visit: rows older than 90 days are pruned on write', oldGone === 0, 'n=' + oldGone);
+
+  // v9: an old-style row (no stored IP/city) falls back to the hash prefix in the API.
+  db.prepare("INSERT INTO visitors (id, ip_hash, ua, first_seen, last_seen, visit_count, pages, note) VALUES ('oldrow00000000002', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', '', ?, ?, 2, '{}', '')").run(Date.now() - 1000, Date.now() - 1000);
+  const listOld = await req('GET', '/api/admin/visitors', { ip: '10.1.0.4', headers: auth });
+  const oldRow = (await listOld.json()).visitors.find((v) => v.id === 'oldrow00000000002');
+  check('visit v9: old row without stored IP falls back to hash prefix', !!oldRow && oldRow.ip === '' && oldRow.city === '' && oldRow.country === '' && oldRow.ip_hash === 'cccccccccccc', JSON.stringify(oldRow));
 
   // Visitor note: save, read back, clear, validation.
   const visId = vis.id;

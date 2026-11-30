@@ -3,7 +3,8 @@
  * Cloudflare Worker + D1. Auth/session patterns follow Mini Link
  * (~/workspace/url-shortener/src/index.js): PBKDF2-SHA256 password
  * verification, DB-backed sessions with a peppered token hash, IP-hash
- * rate limiting. Raw IPs are never stored.
+ * rate limiting. Visitor rows store the raw IP + city (admin-only,
+ * v9); security events still store hashes only.
  *
  * Secrets ONLY via env: ADMIN_PASSWORD_HASH, SESSION_SECRET.
  * Never hardcode, never log.
@@ -15,9 +16,10 @@
  * (client cards with chosen services/products and totals), price
  * editing for services AND products (overrides + optional sale prices;
  * the shop picks service prices up via GET /api/prices; the discount %
- * is computed from the two prices), and visitor statistics (hashed IPs,
- * visit counts, pages viewed, totals) with admin-only notes on quotes,
- * products and visitors. Notes never leave the admin panel.
+ * is computed from the two prices), and visitor statistics (raw IP +
+ * city, visit counts, pages viewed, totals — admin-only) with
+ * admin-only notes on quotes, products and visitors. Notes never leave
+ * the admin panel.
  *
  * Stock semantics: a missing row, or a NULL value, means "unset" — the
  * shop shows no stock line for that product. stock = 0 means "out of
@@ -426,6 +428,30 @@ async function ensureSchema(env) {
   } catch (e) {
     console.error('ensureSchema v8 error:', e && e.message ? e.message : e);
   }
+  // v9: raw IP + city/country on visitors (Shao's word: the IP must show
+  // directly, plus the city). New columns on the existing table; each
+  // ALTER runs only when the column is missing, so a retried migration
+  // never fails on an existing column. Old rows keep empty ip/city
+  // until their next visit updates the row.
+  try {
+    const flag9 = await env.STOCK_DB.prepare(
+      "SELECT value FROM schema_meta WHERE key = 'v9_visitors_ip'",
+    ).first();
+    if (!flag9 || flag9.value !== '1') {
+      const vcols = await env.STOCK_DB.prepare('PRAGMA table_info(visitors)').all();
+      const vnames = new Set((vcols.results || []).map((c) => c.name));
+      const stmts9 = [];
+      if (!vnames.has('ip')) stmts9.push(env.STOCK_DB.prepare("ALTER TABLE visitors ADD COLUMN ip TEXT NOT NULL DEFAULT ''"));
+      if (!vnames.has('city')) stmts9.push(env.STOCK_DB.prepare("ALTER TABLE visitors ADD COLUMN city TEXT NOT NULL DEFAULT ''"));
+      if (!vnames.has('country')) stmts9.push(env.STOCK_DB.prepare("ALTER TABLE visitors ADD COLUMN country TEXT NOT NULL DEFAULT ''"));
+      stmts9.push(env.STOCK_DB.prepare(
+        "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('v9_visitors_ip', '1')",
+      ));
+      await env.STOCK_DB.batch(stmts9);
+    }
+  } catch (e) {
+    console.error('ensureSchema v9 error:', e && e.message ? e.message : e);
+  }
   schemaChecked = true;
 }
 
@@ -505,7 +531,9 @@ async function ipHash(request, env) {
 
 // Visitor statistics (v8) use a STABLE hash: the same visitor must map
 // to the same row across days, unlike ipHash() above, whose salt rotates
-// daily. The raw IP is never stored — only this hash.
+// daily. The hash is the fallback row key when the shop sends no client
+// id. Since v9 the raw IP + city are ALSO stored on the row (admin-only)
+// and shown in the admin panel.
 const VISITOR_SALT = 'locallink-visitor-v1';
 const VISITOR_RETENTION_DAYS = 90;
 const VISITOR_MAX_ROWS = 5000;
@@ -834,14 +862,25 @@ async function handleVisit(env, request) {
   const path = cleanText(body && body.path, 200) || '#/';
   const section = cleanText(body && body.section, 100);
   const ua = (request.headers.get('User-Agent') || '').slice(0, 120);
+  // v9: raw IP + geo from Cloudflare (free, no external API). request.cf
+  // is undefined outside Cloudflare, so guard it.
+  const rawIp = request.headers.get('CF-Connecting-IP') || '';
+  const cf = request.cf || {};
+  const city = cleanText(cf.city, 100);
+  const country = cleanText(cf.country, 10);
   const now = Date.now();
   const key = pageKeyFor(event, path, section);
   try {
     const row = await env.STOCK_DB.prepare(
-      'SELECT visit_count, pages FROM visitors WHERE id = ?',
+      'SELECT visit_count, pages, ip, city, country FROM visitors WHERE id = ?',
     ).bind(id).first();
     let pages = {};
     let visits = 1;
+    // v9: keep the stored IP/city when the new visit carries none
+    // (Cloudflare may not know the city); a new non-empty value wins.
+    let keepIp = rawIp;
+    let keepCity = city;
+    let keepCountry = country;
     if (row) {
       try {
         pages = JSON.parse(row.pages);
@@ -851,6 +890,9 @@ async function handleVisit(env, request) {
       }
       visits = (row.visit_count || 0) + (event === 'load' ? 1 : 0);
       if (visits < 1) visits = 1;
+      if (!keepIp) keepIp = row.ip || '';
+      if (!keepCity) keepCity = row.city || '';
+      if (!keepCountry) keepCountry = row.country || '';
     }
     if (Object.prototype.hasOwnProperty.call(pages, key)) {
       pages[key] = (pages[key] || 0) + 1;
@@ -859,12 +901,12 @@ async function handleVisit(env, request) {
     }
     if (row) {
       await env.STOCK_DB.prepare(
-        'UPDATE visitors SET ip_hash = ?, ua = ?, last_seen = ?, visit_count = ?, pages = ? WHERE id = ?',
-      ).bind(ipHash, ua, now, visits, JSON.stringify(pages), id).run();
+        'UPDATE visitors SET ip_hash = ?, ip = ?, city = ?, country = ?, ua = ?, last_seen = ?, visit_count = ?, pages = ? WHERE id = ?',
+      ).bind(ipHash, keepIp, keepCity, keepCountry, ua, now, visits, JSON.stringify(pages), id).run();
     } else {
       await env.STOCK_DB.prepare(
-        'INSERT INTO visitors (id, ip_hash, ua, first_seen, last_seen, visit_count, pages, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      ).bind(id, ipHash, ua, now, now, visits, JSON.stringify(pages), '').run();
+        'INSERT INTO visitors (id, ip_hash, ip, city, country, ua, first_seen, last_seen, visit_count, pages, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).bind(id, ipHash, keepIp, keepCity, keepCountry, ua, now, now, visits, JSON.stringify(pages), '').run();
     }
     // Prune rows older than 90 days so the table does not grow forever.
     await env.STOCK_DB.prepare(
@@ -894,7 +936,7 @@ async function handleVisitorsGet(env, request) {
   dayStart.setUTCHours(0, 0, 0, 0);
   const todayMs = dayStart.getTime();
   const { results } = await env.STOCK_DB.prepare(
-    'SELECT id, ip_hash, ua, first_seen, last_seen, visit_count, pages, note FROM visitors ORDER BY last_seen DESC LIMIT 200',
+    'SELECT id, ip_hash, ip, city, country, ua, first_seen, last_seen, visit_count, pages, note FROM visitors ORDER BY last_seen DESC LIMIT 200',
   ).all();
   const countSince = async (ms) => {
     const r = await env.STOCK_DB.prepare('SELECT COUNT(*) AS n FROM visitors WHERE last_seen >= ?').bind(ms).first();
@@ -910,7 +952,12 @@ async function handleVisitorsGet(env, request) {
     }
     return {
       id: r.id,
-      ip: String(r.ip_hash).slice(0, 12),
+      // v9: the raw IP is shown in the admin panel. Old rows have no
+      // stored IP (''), so the admin falls back to the hash prefix.
+      ip: r.ip || '',
+      ip_hash: String(r.ip_hash).slice(0, 12),
+      city: r.city || '',
+      country: r.country || '',
       ua: r.ua || '',
       first_seen: r.first_seen,
       last_seen: r.last_seen,
@@ -1638,7 +1685,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       <div id="price-rows"><p class="sub">იტვირთება…</p></div>
     </div>
     <div id="tab-visitors" hidden>
-      <p class="sub">ანონიმური სტატისტიკა: IP მისამართები არ ინახება (მხოლოდ ჰეში), ჩანაწერები 90 დღის შემდეგ იშლება.</p>
+      <p class="sub">ვიზიტების სტატისტიკა: IP მისამართი და ქალაქი ჩანს მხოლოდ ადმინისტრატორს, ჩანაწერები 90 დღის შემდეგ იშლება.</p>
       <div class="vis-totals">
         <div class="total-box"><span>დღეს</span><strong id="vis-today">—</strong></div>
         <div class="total-box"><span>7 დღე</span><strong id="vis-7d">—</strong></div>
@@ -1998,8 +2045,8 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
   }
 
   /* Visitor statistics: totals + one card per visitor (newest first).
-     The IP is shown only as a 12-char hash prefix; the raw IP is never
-     stored or shown. */
+     v9: the raw IP + city are shown; old rows without a stored IP fall
+     back to the 12-char hash prefix and '—' for the city. */
   function loadVisitors() {
     var box = document.getElementById('visitor-list');
     fetch('/api/admin/visitors').then(function (res) {
@@ -2028,8 +2075,10 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       var parts = [];
       for (var k = 0; k < keys.length; k++) parts.push(escHtml(keys[k]) + ' ×' + v.pages[keys[k]]);
       var pages = parts.length ? parts.join(' · ') : '—';
-      out += '<div class="card"><div class="quote-head"><h2><code>' + escHtml(v.ip) + '</code></h2><span class="quote-date">' + last + '</span></div>' +
-        '<p class="quote-meta">ვიზიტები: ' + v.visit_count + ' · პირველად: ' + first + '</p>' +
+      var ipLabel = v.ip ? escHtml(v.ip) : escHtml(v.ip_hash || '');
+      var place = v.city ? escHtml(v.city) + (v.country ? ', ' + escHtml(v.country) : '') : '—';
+      out += '<div class="card"><div class="quote-head"><h2><code>' + ipLabel + '</code></h2><span class="quote-date">' + last + '</span></div>' +
+        '<p class="quote-meta">ვიზიტები: ' + v.visit_count + ' · პირველად: ' + first + ' · ქალაქი: ' + place + '</p>' +
         '<p class="vis-pages">ნანახი: ' + pages + '</p>' +
         '<div class="field"><label>ჩანიშვნა</label><textarea data-visitor-note="' + escHtml(v.id) + '" rows="2">' + escHtml(v.note || '') + '</textarea></div>' +
         '<button class="btn btn-outline btn-sm" type="button" data-visitor-note-save="' + escHtml(v.id) + '">ჩანიშვნის შენახვა</button> <span class="saved" data-visitor-note-saved="' + escHtml(v.id) + '" hidden>შენახულია ✓</span></div>';
