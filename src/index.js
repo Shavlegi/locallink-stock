@@ -862,17 +862,20 @@ async function handleQuoteDelete(env, request, id) {
   return json({ ok: true, id });
 }
 
-// POST /api/admin/quotes/:id/items — add items to a saved quote card
-// or remove one from it. Add takes one item ({id, qty}) or a batch
-// from the add picker ({items: [{id, qty}, ...]}). A batch is validated
-// and merged as a whole: any bad entry rejects the entire batch and
-// nothing is added. The item list is rebuilt through buildQuoteItems,
-// so pricing (effective price = sale price when a discount is active),
-// qty limits and the bundle-exclusivity rule are exactly the same as
-// on creation. Client-sent prices are ignored completely; totals are
-// recomputed server-side and persisted with the items JSON. Removing
-// the last item is rejected — the whole card is deleted with the
-// existing "წაშლა" button instead.
+// POST /api/admin/quotes/:id/items — add items to a saved quote card,
+// remove one from it, or clear all of them ({action: 'clear'}). Add
+// takes one item ({id, qty}) or a batch from the add picker
+// ({items: [{id, qty}, ...]}). A batch is validated and merged as a
+// whole: any bad entry rejects the entire batch and nothing is added.
+// The item list is rebuilt through buildQuoteItems, so pricing
+// (effective price = sale price when a discount is active), qty limits
+// and the bundle-exclusivity rule are exactly the same as on creation.
+// Client-sent prices are ignored completely; totals are recomputed
+// server-side and persisted with the items JSON. Removing the last
+// line or clearing all leaves an EMPTY card (items [], totals 0) —
+// the card stays, the picker refills it, and the receipt button hides
+// until it has items again. Creation still requires at least one
+// item; only edits may empty a card.
 async function handleQuoteItems(env, request, id) {
   if (!originAllowed(request)) return error('არასწორი წყარო (Origin).', 403);
   const session = await requireSession(env, request);
@@ -895,11 +898,13 @@ async function handleQuoteItems(env, request, id) {
     current = [];
   }
   const action = body && body.action;
-  if (action !== 'add' && action !== 'remove') return error('არასწორი მოქმედება.', 400);
+  if (action !== 'add' && action !== 'remove' && action !== 'clear') return error('არასწორი მოქმედება.', 400);
   // Work with {id, qty} pairs only — names and prices are re-derived
   // from the effective catalog below.
-  const pairs = current.map((it) => ({ id: it.id, qty: it.qty }));
-  if (action === 'add') {
+  let pairs = current.map((it) => ({ id: it.id, qty: it.qty }));
+  if (action === 'clear') {
+    pairs = [];
+  } else if (action === 'add') {
     let adds = null;
     if (Array.isArray(body && body.items)) {
       if (!body.items.length) return error('აირჩიეთ მინიმუმ ერთი პუნქტი.', 400);
@@ -938,7 +943,8 @@ async function handleQuoteItems(env, request, id) {
     if (typeof itemId !== 'string' || !itemId) return error('არასწორი სერვისი ან პროდუქტი.', 400);
     const idx = pairs.findIndex((p) => p.id === itemId);
     if (idx === -1) return error('პუნქტი ბარათში ვერ მოიძებნა.', 400);
-    if (pairs.length === 1) return error('შეკვეთაში მინიმუმ ერთი პუნქტი უნდა დარჩეს.', 400);
+    // The whole line goes, all its qty — including the last line,
+    // which leaves the card empty (refillable from the picker).
     pairs.splice(idx, 1);
   }
   // Bundle + parts can never coexist — same rule as on creation.
@@ -946,10 +952,18 @@ async function handleQuoteItems(env, request, id) {
   if (ids.has('gbp-all') && (ids.has('gbp-create') || ids.has('gbp-fill') || ids.has('gbp-verify'))) {
     return error('„სამივე ერთად" და მისი ნაწილები ერთად ვერ დაემატება.', 400);
   }
-  const effective = await effectiveCatalog(env);
-  const effMap = new Map(effective.map((c) => [c.id, c]));
-  const built = buildQuoteItems(pairs, effMap);
-  if (!built) return error('აირჩიეთ მინიმუმ ერთი პუნქტი სწორი რაოდენობითა და ფასით.', 400);
+  // An empty list is a valid edit result (remove the last line, or
+  // clear all): persist it with zero totals. buildQuoteItems still
+  // rejects an empty list, which is what creation needs.
+  let built;
+  if (!pairs.length) {
+    built = { items: [], totalOnce: 0, totalMonthly: 0 };
+  } else {
+    const effective = await effectiveCatalog(env);
+    const effMap = new Map(effective.map((c) => [c.id, c]));
+    built = buildQuoteItems(pairs, effMap);
+    if (!built) return error('აირჩიეთ მინიმუმ ერთი პუნქტი სწორი რაოდენობითა და ფასით.', 400);
+  }
   await env.STOCK_DB.prepare(
     'UPDATE quotes SET items = ?, total_once = ?, total_monthly = ? WHERE id = ?',
   ).bind(JSON.stringify(built.items), built.totalOnce, built.totalMonthly, id).run();
@@ -1253,6 +1267,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
 .quote-items{margin:0 0 10px;padding:0;list-style:none;font-size:14px}
 .quote-items li{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-top:1px solid var(--border)}
 .quote-items li:first-child{border-top:0}
+.quote-items li.quote-empty{color:var(--muted)}
 .quote-total{font-weight:700;font-size:15px;margin-bottom:12px}
 .quote-date{color:var(--muted);font-size:12px;white-space:nowrap}
 .quote-actions{display:flex;gap:10px;flex-wrap:wrap}
@@ -1799,6 +1814,9 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       if (q.phone) out += '<p class="quote-meta"><a href="tel:' + escHtml(q.phone.replace(/[^+0-9]/g, '')) + '">' + escHtml(q.phone) + '</a></p>';
       if (q.note) out += '<p class="quote-note">' + escHtml(q.note) + '</p>';
       out += '<ul class="quote-items">';
+      if (!q.items.length) {
+        out += '<li class="quote-empty">პუნქტები არ არის</li>';
+      }
       for (var j = 0; j < q.items.length; j++) {
         var it = q.items[j];
         out += '<li><span>' + escHtml(it.name) + ' × ' + it.qty + '</span><span class="it-right"><span>' + (it.price * it.qty) + '₾' + (it.monthly ? '/თვე' : '') + '</span><button class="it-del" type="button" data-del-item="' + it.id + '" aria-label="პუნქტის წაშლა">×</button></span></li>';
@@ -1807,11 +1825,17 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       var totals = [];
       if (q.total_once > 0) totals.push('ერთჯერადი: ' + q.total_once + '₾');
       if (q.total_monthly > 0) totals.push('ყოველთვიური: ' + q.total_monthly + '₾/თვე');
-      out += '<p class="quote-total">' + totals.join(' · ') + '</p>';
-      out += '<div class="quote-add"><button class="btn btn-outline btn-sm" type="button" data-toggle-picker="' + q.id + '">+ დამატება</button></div>' +
+      out += '<p class="quote-total">' + (totals.length ? totals.join(' · ') : 'ერთჯერადი: 0₾') + '</p>';
+      // Clear-all sits next to "+ დამატება" (the edit controls
+      // together) and only exists while there is something to clear.
+      // The receipt button likewise only exists while the card has
+      // items; an empty card shows the picker but no receipt button.
+      var clearBtn = q.items.length ? '<button class="btn btn-outline btn-sm" type="button" data-clear-quote="' + q.id + '">ყველას წაშლა</button>' : '';
+      out += '<div class="quote-add"><button class="btn btn-outline btn-sm" type="button" data-toggle-picker="' + q.id + '">+ დამატება</button>' + clearBtn + '</div>' +
         '<div class="quote-picker" data-picker="' + q.id + '" hidden></div>' +
         '<p class="err" data-quote-err hidden></p>';
-      out += '<div class="quote-actions"><button class="btn btn-outline" type="button" data-copy-receipt="' + q.id + '">ქვითრის კოპირება</button><button class="btn btn-danger" type="button" data-del-quote="' + q.id + '">წაშლა</button></div></div>';
+      var copyBtn = q.items.length ? '<button class="btn btn-outline" type="button" data-copy-receipt="' + q.id + '">ქვითრის კოპირება</button>' : '';
+      out += '<div class="quote-actions">' + copyBtn + '<button class="btn btn-danger" type="button" data-del-quote="' + q.id + '">წაშლა</button></div></div>';
     }
     box.innerHTML = out;
   }
@@ -2164,8 +2188,8 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
     });
   });
 
-  /* Add items to a saved quote card (one item or a picker batch) or
-     remove one item from it. On success the list reloads from the
+  /* Add items to a saved quote card (one item or a picker batch),
+     remove one item from it, or clear all of them. On success the list reloads from the
      server, so items, totals and the receipt all come from the updated
      card — the receipt builder reads quotesById, so it reflects the
      edit with no extra work. Item removal has no confirm dialog: it is
@@ -2268,6 +2292,17 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
         }
         return;
       }
+    }
+    /* Clear all items on a card at once — confirm first, like deleting
+       the whole card (unlike ×, this is not a one-tap undo). The empty
+       card stays and can be refilled from the picker. */
+    var clearAll = e.target.closest ? e.target.closest('[data-clear-quote]') : null;
+    if (clearAll) {
+      var cardCl = clearAll.closest ? clearAll.closest('.card') : null;
+      var qidCl = clearAll.getAttribute('data-clear-quote');
+      if (!window.confirm('ყველა პუნქტი წაიშალოს?')) return;
+      if (cardCl && qidCl) editQuoteItems(clearAll, cardCl, qidCl, { action: 'clear' });
+      return;
     }
     var del = e.target.closest ? e.target.closest('[data-del-quote]') : null;
     if (!del) return;

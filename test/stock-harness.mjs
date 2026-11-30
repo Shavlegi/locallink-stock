@@ -1021,6 +1021,9 @@ let cookie = null;
   const page0 = await req('GET', '/admin');
   const html0 = await page0.text();
   check('edit: card has item delete buttons', html0.includes('data-del-item') && html0.includes('class="it-del"') && html0.includes('პუნქტის წაშლა'));
+  check('edit: old last-item guard gone from served page', !html0.includes('შეკვეთაში მინიმუმ ერთი პუნქტი უნდა დარჩეს.'));
+  check('edit: card has clear-all button', html0.includes('data-clear-quote') && html0.includes('ყველას წაშლა') && html0.includes('ყველა პუნქტი წაიშალოს?'));
+  check('edit: empty card state in served page', html0.includes('პუნქტები არ არის') && html0.includes('quote-empty'));
   check('edit: card has add picker toggle', html0.includes('data-toggle-picker') && html0.includes('data-picker') && html0.includes('+ დამატება') && html0.includes('quote-picker') && html0.includes('quote-add') && !html0.includes('data-add-select') && !html0.includes('addOptionsHtml'));
   check('edit: picker wiring present', html0.includes('refreshQuotePickers') && html0.includes('quotePickerHtml') && html0.includes('data-pick') && html0.includes('enforcePickerBundle') && html0.includes('data-picker-add') && html0.includes('data-picker-cancel'));
 
@@ -1095,16 +1098,28 @@ let cookie = null;
   const remUnknown = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'remove', id: 'nope' } });
   check('edit: remove unknown item 400', remUnknown.status === 400);
 
-  // Removing the last item is rejected; the card itself is untouched.
+  // Removing the last item empties the card (totals 0) instead of
+  // rejecting — the card stays and can be refilled from the picker.
   const single = await req('POST', '/api/admin/quotes', { ip: '10.0.0.81', headers: jsonHeaders, body: { first_name: 'ერთი', items: [{ id: 'banner', qty: 1 }] } });
   const singleData = await single.json();
   const qSingle = singleData.id;
   const remLast = await req('POST', itemsUrl(qSingle), { ip: '10.0.0.81', headers: jsonHeaders, body: { action: 'remove', id: 'banner' } });
   const remLastData = await remLast.json();
-  check('edit: remove last item rejected with Georgian message', remLast.status === 400 && typeof remLastData.error === 'string' && remLastData.error.includes('მინიმუმ ერთი პუნქტი'), JSON.stringify(remLastData));
+  check('edit: remove last item succeeds, card empty (totals 0)', remLast.status === 200 && remLastData.quote && remLastData.quote.items.length === 0 && remLastData.quote.total_once === 0 && remLastData.quote.total_monthly === 0, JSON.stringify(remLastData));
   const listSingle = await req('GET', '/api/admin/quotes', { ip: '10.0.0.81', headers: auth });
   const cardSingle = (await listSingle.json()).quotes.find((q) => q.id === qSingle);
-  check('edit: rejected last-remove leaves card unchanged', cardSingle && cardSingle.items.length === 1 && cardSingle.total_once === 3, JSON.stringify(cardSingle));
+  check('edit: emptied card persists with zero totals', cardSingle && cardSingle.items.length === 0 && cardSingle.total_once === 0 && cardSingle.total_monthly === 0, JSON.stringify(cardSingle));
+  // Refill the empty card via batch add: totals + items come back.
+  const refill = await req('POST', itemsUrl(qSingle), { ip: '10.0.0.81', headers: jsonHeaders, body: { action: 'add', items: [{ id: 'logo', qty: 1 }, { id: 'banner', qty: 1 }] } });
+  const refillData = await refill.json();
+  check('edit: refill empty card via batch add (once 13)', refill.status === 200 && refillData.quote.items.length === 2 && refillData.quote.total_once === 13 && refillData.quote.total_monthly === 0, JSON.stringify(refillData));
+
+  // × on a qty-2 line removes the WHOLE line, not one unit.
+  const qtyCard = await req('POST', '/api/admin/quotes', { ip: '10.0.0.81', headers: jsonHeaders, body: { first_name: 'რაოდენობა', items: [{ id: 'logo', qty: 2 }, { id: 'banner', qty: 1 }] } });
+  const qQty = (await qtyCard.json()).id;
+  const remQty = await req('POST', itemsUrl(qQty), { ip: '10.0.0.81', headers: jsonHeaders, body: { action: 'remove', id: 'logo' } });
+  const remQtyData = await remQty.json();
+  check('edit: remove qty-2 line removes whole line (once 3, 1 item left)', remQty.status === 200 && !remQtyData.quote.items.some((i) => i.id === 'logo') && remQtyData.quote.items.length === 1 && remQtyData.quote.total_once === 3, JSON.stringify(remQtyData));
 
   // Bundle exclusivity, both directions.
   const bPart = await req('POST', '/api/admin/quotes', { ip: '10.0.0.81', headers: jsonHeaders, body: { first_name: 'ბანდლი1', items: [{ id: 'gbp-create', qty: 1 }] } });
@@ -1166,6 +1181,17 @@ let cookie = null;
     check('edit: receipt totals match edited card', receiptR.includes('ჯამი: 146₾ ერთჯერადი + 50₾/თვე') && receiptR.includes('გადასახდელია: 146₾ ერთჯერადი + 50₾/თვე'), JSON.stringify(receiptR));
     vm.runInContext('renderQuotes([' + JSON.stringify(editedR) + '])', sandboxR);
     check('edit: rendered card has item delete + picker toggle', boxR.innerHTML.includes('data-del-item="banner"') && boxR.innerHTML.includes('data-del-item="logo"') && boxR.innerHTML.includes('data-toggle-picker="' + qid + '"') && boxR.innerHTML.includes('data-picker="' + qid + '"') && boxR.innerHTML.includes('+ დამატება') && !boxR.innerHTML.includes('data-add-select') && !boxR.innerHTML.includes('<optgroup'), JSON.stringify(boxR.innerHTML.slice(0, 400)));
+    check('edit: rendered card has clear-all button', boxR.innerHTML.includes('data-clear-quote="' + qid + '"') && boxR.innerHTML.includes('ყველას წაშლა'), JSON.stringify(boxR.innerHTML.slice(0, 400)));
+    // Empty state: no items → empty line, 0₾ totals, no receipt button,
+    // no clear-all button, picker toggle still present.
+    const emptyQ = { id: 999001, first_name: 'ცარიელი', last_name: '', phone: '', note: '', items: [], total_once: 0, total_monthly: 0, created_at: Date.now() };
+    vm.runInContext('renderQuotes([' + JSON.stringify(emptyQ) + '])', sandboxR);
+    check('edit: empty card renders empty state', boxR.innerHTML.includes('პუნქტები არ არის') && boxR.innerHTML.includes('ერთჯერადი: 0₾') && !boxR.innerHTML.includes('data-copy-receipt') && !boxR.innerHTML.includes('data-clear-quote') && !boxR.innerHTML.includes('data-del-item') && boxR.innerHTML.includes('data-toggle-picker="999001"') && boxR.innerHTML.includes('data-picker="999001"'), JSON.stringify(boxR.innerHTML));
+    // The refilled single card (logo + banner) shows receipt + clear-all again.
+    const listSingleR = await req('GET', '/api/admin/quotes', { ip: '10.0.0.80', headers: auth });
+    const refilledR = (await listSingleR.json()).quotes.find((q) => q.id === qSingle);
+    vm.runInContext('renderQuotes([' + JSON.stringify(refilledR) + '])', sandboxR);
+    check('edit: refilled card shows receipt + clear-all again', boxR.innerHTML.includes('data-copy-receipt="' + qSingle + '"') && boxR.innerHTML.includes('data-clear-quote="' + qSingle + '"') && !boxR.innerHTML.includes('პუნქტები არ არის') && boxR.innerHTML.includes('ერთჯერადი: 13₾'), JSON.stringify(boxR.innerHTML));
   }
 
   // ---------- batch add (picker submit): one request, all-or-nothing ----------
@@ -1197,6 +1223,26 @@ let cookie = null;
   const listBatch = await req('GET', '/api/admin/quotes', { ip: '10.0.0.82', headers: auth });
   const batchCard = (await listBatch.json()).quotes.find((q) => q.id === qBatch);
   check('edit: rejected batches leave batch card unchanged', batchCard && batchCard.total_once === 29 && batchCard.total_monthly === 25 && batchCard.items.length === 3, JSON.stringify(batchCard));
+
+  // ---------- clear-all: empty a card in one request ----------
+  const mkC = await req('POST', '/api/admin/quotes', { ip: '10.0.0.83', headers: jsonHeaders, body: { first_name: 'გასაწმენდი', items: [{ id: 'logo', qty: 1 }, { id: 'banner', qty: 2 }, { id: 'm-posts', qty: 1 }] } });
+  const qClear = (await mkC.json()).id;
+  const clearNoAuth = await req('POST', itemsUrl(qClear), { ip: '10.0.0.83', headers: { 'Content-Type': 'application/json' }, body: { action: 'clear' } });
+  check('edit: clear rejects unauthenticated', clearNoAuth.status === 401);
+  const clearCross = await req('POST', itemsUrl(qClear), { ip: '10.0.0.83', headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example', ...auth }, body: { action: 'clear' } });
+  check('edit: clear rejects cross-site Origin', clearCross.status === 403);
+  const clearMissing = await req('POST', itemsUrl(99999), { ip: '10.0.0.83', headers: jsonHeaders, body: { action: 'clear' } });
+  check('edit: clear on unknown quote 404', clearMissing.status === 404);
+  const clear1 = await req('POST', itemsUrl(qClear), { ip: '10.0.0.83', headers: jsonHeaders, body: { action: 'clear' } });
+  const clear1Data = await clear1.json();
+  check('edit: clear-all empties multi-item card (totals 0)', clear1.status === 200 && clear1Data.quote && clear1Data.quote.items.length === 0 && clear1Data.quote.total_once === 0 && clear1Data.quote.total_monthly === 0, JSON.stringify(clear1Data));
+  const clearAgain = await req('POST', itemsUrl(qClear), { ip: '10.0.0.83', headers: jsonHeaders, body: { action: 'clear' } });
+  const clearAgainData = await clearAgain.json();
+  check('edit: clear on already-empty card is a no-op success', clearAgain.status === 200 && clearAgainData.quote.items.length === 0 && clearAgainData.quote.total_once === 0, JSON.stringify(clearAgainData));
+  // Refill the cleared card: totals + items come back.
+  const clearRefill = await req('POST', itemsUrl(qClear), { ip: '10.0.0.83', headers: jsonHeaders, body: { action: 'add', items: [{ id: 'logo', qty: 1 }] } });
+  const clearRefillData = await clearRefill.json();
+  check('edit: refill cleared card via batch add (once 10)', clearRefill.status === 200 && clearRefillData.quote.items.length === 1 && clearRefillData.quote.total_once === 10, JSON.stringify(clearRefillData));
 
   // ---------- picker markup + bundle logic (vm-extracted functions) ----------
   // Seed GBP discounts so the picker rows show base → sale + badge.
@@ -1261,9 +1307,11 @@ let cookie = null;
   await req('DELETE', '/api/admin/quotes/' + qAll, { ip: '10.0.0.81', headers: auth });
   await req('DELETE', '/api/admin/quotes/' + qBatch, { ip: '10.0.0.82', headers: auth });
   await req('DELETE', '/api/admin/quotes/' + qBPart, { ip: '10.0.0.82', headers: auth });
+  await req('DELETE', '/api/admin/quotes/' + qQty, { ip: '10.0.0.81', headers: auth });
+  await req('DELETE', '/api/admin/quotes/' + qClear, { ip: '10.0.0.83', headers: auth });
   const listFinal = await req('GET', '/api/admin/quotes', { ip: '10.0.0.80', headers: auth });
   const idsFinal = (await listFinal.json()).quotes.map((q) => q.id);
-  check('edit: all test cards gone after cleanup', !idsFinal.includes(qid) && !idsFinal.includes(qSingle) && !idsFinal.includes(qPart) && !idsFinal.includes(qAll) && !idsFinal.includes(qBatch) && !idsFinal.includes(qBPart), idsFinal.join(','));
+  check('edit: all test cards gone after cleanup', !idsFinal.includes(qid) && !idsFinal.includes(qSingle) && !idsFinal.includes(qPart) && !idsFinal.includes(qAll) && !idsFinal.includes(qBatch) && !idsFinal.includes(qBPart) && !idsFinal.includes(qQty) && !idsFinal.includes(qClear), idsFinal.join(','));
 }
 
 // ---------- logout ----------
