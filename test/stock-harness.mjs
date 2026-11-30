@@ -878,7 +878,7 @@ let cookie = null;
     console,
   };
   vm.createContext(sandbox);
-  const fns = ['escHtml', 'receiptDate', 'catalogEntry', 'receiptPct', 'receiptItemLine', 'bundleLines', 'receiptText', 'renderQuotes'].map((n) => extractFn(inlineScript, n));
+  const fns = ['escHtml', 'receiptDate', 'catalogEntry', 'receiptPct', 'receiptItemLine', 'bundleLines', 'receiptText', 'renderQuotes', 'addOptionsHtml'].map((n) => extractFn(inlineScript, n));
   check('receipt: functions extractable from admin page', fns.every((f) => f !== null) && phoneLine !== null && siteLine !== null && gbpPartsLine !== null);
   if (fns.every((f) => f !== null) && phoneLine !== null && siteLine !== null && gbpPartsLine !== null) {
     vm.runInContext(phoneLine + '\n' + siteLine + '\n' + gbpPartsLine + '\nvar quotesById = {};\nvar catalog = null;\n' + fns.join('\n'), sandbox);
@@ -1009,6 +1009,175 @@ let cookie = null;
   }
   // Clean up the seeded prices so later blocks see empty maps.
   for (const s of seed) await req('DELETE', '/api/admin/prices/' + s.id, { ip: '10.0.0.60', headers: authR });
+}
+
+// ---------- quote item editing: add/remove items on a saved card ----------
+{
+  const auth = { Cookie: cookie };
+  const jsonHeaders = { 'Content-Type': 'application/json', ...auth };
+  const itemsUrl = (qid) => '/api/admin/quotes/' + qid + '/items';
+
+  // Admin page markers for the editing UI.
+  const page0 = await req('GET', '/admin');
+  const html0 = await page0.text();
+  check('edit: card has item delete buttons', html0.includes('data-del-item') && html0.includes('class="it-del"') && html0.includes('პუნქტის წაშლა'));
+  check('edit: card has add-item row', html0.includes('data-add-item') && html0.includes('data-add-select') && html0.includes('data-add-qty') && html0.includes('დამატება') && html0.includes('quote-add'));
+  check('edit: add-select refresh wiring present', html0.includes('refreshQuoteAddSelects') && html0.includes('addOptionsHtml') && html0.includes('optgroup'));
+
+  const mk = await req('POST', '/api/admin/quotes', { ip: '10.0.0.80', headers: jsonHeaders, body: { first_name: 'რედაქტირება', items: [{ id: 'logo', qty: 1 }, { id: 'm-care', qty: 1 }] } });
+  const mkData = await mk.json();
+  check('edit: base quote created (10 once + 25 monthly)', mk.status === 200 && mkData.total_once === 10 && mkData.total_monthly === 25, JSON.stringify(mkData));
+  const qid = mkData.id;
+
+  const noAuth = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: { 'Content-Type': 'application/json' }, body: { action: 'add', id: 'logo', qty: 1 } });
+  check('edit: items POST rejects unauthenticated', noAuth.status === 401);
+  const cross = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example', ...auth }, body: { action: 'add', id: 'logo', qty: 1 } });
+  check('edit: items POST rejects cross-site Origin', cross.status === 403);
+  const missing = await req('POST', itemsUrl(99999), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'logo', qty: 1 } });
+  check('edit: unknown quote 404', missing.status === 404);
+  const badId = await req('POST', itemsUrl('abc'), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'logo', qty: 1 } });
+  check('edit: non-numeric quote id 400', badId.status === 400);
+  const badId2 = await req('POST', itemsUrl('12x'), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'logo', qty: 1 } });
+  check('edit: trailing-garbage quote id 400', badId2.status === 400);
+  const badAction = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'update', id: 'logo', qty: 1 } });
+  check('edit: invalid action 400', badAction.status === 400);
+  const noAction = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { id: 'logo', qty: 1 } });
+  check('edit: missing action 400', noAction.status === 400);
+  const badJson = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: '{not json' });
+  check('edit: malformed JSON 400', badJson.status === 400);
+  const badItem = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'nope', qty: 1 } });
+  check('edit: add rejects unknown item id', badItem.status === 400);
+  const qty0 = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'logo', qty: 0 } });
+  check('edit: add rejects qty 0', qty0.status === 400);
+  const qty100 = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'logo', qty: 100 } });
+  check('edit: add rejects qty 100', qty100.status === 400);
+  const qtyFrac = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'logo', qty: 1.5 } });
+  check('edit: add rejects fractional qty', qtyFrac.status === 400);
+  const qtyStr = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'logo', qty: '2' } });
+  check('edit: add rejects string qty', qtyStr.status === 400);
+  const qtyMissing = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'logo' } });
+  check('edit: add rejects missing qty', qtyMissing.status === 400);
+
+  // Add a new item: totals recompute server-side.
+  const add1 = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'site-build', qty: 2 } });
+  const add1Data = await add1.json();
+  check('edit: add site-build x2 (once 110)', add1.status === 200 && add1Data.quote && add1Data.quote.total_once === 110 && add1Data.quote.total_monthly === 25 && add1Data.quote.items.length === 3, JSON.stringify(add1Data));
+  const list1 = await req('GET', '/api/admin/quotes', { ip: '10.0.0.80', headers: auth });
+  const card1 = (await list1.json()).quotes.find((q) => q.id === qid);
+  check('edit: added item persisted with effective price', card1 && card1.items.find((i) => i.id === 'site-build').qty === 2 && card1.items.find((i) => i.id === 'site-build').price === 50, JSON.stringify(card1 && card1.items));
+
+  // Adding a duplicate merges qty instead of duplicating the line.
+  const dup = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'logo', qty: 3 } });
+  const dupData = await dup.json();
+  check('edit: duplicate add merges qty (logo x4, once 140)', dup.status === 200 && dupData.quote.items.find((i) => i.id === 'logo').qty === 4 && dupData.quote.items.length === 3 && dupData.quote.total_once === 140, JSON.stringify(dupData));
+  const cap = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'logo', qty: 96 } });
+  check('edit: merge past 99 rejected', cap.status === 400);
+  const listCap = await req('GET', '/api/admin/quotes', { ip: '10.0.0.80', headers: auth });
+  const cardCap = (await listCap.json()).quotes.find((q) => q.id === qid);
+  check('edit: rejected merge leaves quote unchanged', cardCap && cardCap.total_once === 140 && cardCap.items.find((i) => i.id === 'logo').qty === 4, JSON.stringify(cardCap));
+
+  // Monthly item updates total_monthly.
+  const addM = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'm-posts', qty: 2 } });
+  const addMData = await addM.json();
+  check('edit: add monthly m-posts x2 (monthly 75)', addM.status === 200 && addMData.quote.total_monthly === 75 && addMData.quote.total_once === 140, JSON.stringify(addMData));
+
+  // Sale price applies when a discount is active.
+  const seedDisc = await req('POST', '/api/admin/prices', { ip: '10.0.0.80', headers: jsonHeaders, body: { id: 'banner', price: 5, sale_price: 3 } });
+  check('edit: discount seeded for banner (5→3)', seedDisc.status === 200 && (await seedDisc.json()).salePrice === 3);
+  const addDisc = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'add', id: 'banner', qty: 2 } });
+  const addDiscData = await addDisc.json();
+  check('edit: add charges sale price (banner x2 at 3, once 146)', addDisc.status === 200 && addDiscData.quote.items.find((i) => i.id === 'banner').price === 3 && addDiscData.quote.total_once === 146, JSON.stringify(addDiscData));
+
+  // Remove an item: totals drop, line disappears.
+  const rem = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'remove', id: 'm-care' } });
+  const remData = await rem.json();
+  check('edit: remove m-care (monthly 50, once 146)', rem.status === 200 && remData.quote.total_monthly === 50 && remData.quote.total_once === 146 && !remData.quote.items.some((i) => i.id === 'm-care') && remData.quote.items.length === 4, JSON.stringify(remData));
+  const remUnknown = await req('POST', itemsUrl(qid), { ip: '10.0.0.80', headers: jsonHeaders, body: { action: 'remove', id: 'nope' } });
+  check('edit: remove unknown item 400', remUnknown.status === 400);
+
+  // Removing the last item is rejected; the card itself is untouched.
+  const single = await req('POST', '/api/admin/quotes', { ip: '10.0.0.81', headers: jsonHeaders, body: { first_name: 'ერთი', items: [{ id: 'banner', qty: 1 }] } });
+  const singleData = await single.json();
+  const qSingle = singleData.id;
+  const remLast = await req('POST', itemsUrl(qSingle), { ip: '10.0.0.81', headers: jsonHeaders, body: { action: 'remove', id: 'banner' } });
+  const remLastData = await remLast.json();
+  check('edit: remove last item rejected with Georgian message', remLast.status === 400 && typeof remLastData.error === 'string' && remLastData.error.includes('მინიმუმ ერთი პუნქტი'), JSON.stringify(remLastData));
+  const listSingle = await req('GET', '/api/admin/quotes', { ip: '10.0.0.81', headers: auth });
+  const cardSingle = (await listSingle.json()).quotes.find((q) => q.id === qSingle);
+  check('edit: rejected last-remove leaves card unchanged', cardSingle && cardSingle.items.length === 1 && cardSingle.total_once === 3, JSON.stringify(cardSingle));
+
+  // Bundle exclusivity, both directions.
+  const bPart = await req('POST', '/api/admin/quotes', { ip: '10.0.0.81', headers: jsonHeaders, body: { first_name: 'ბანდლი1', items: [{ id: 'gbp-create', qty: 1 }] } });
+  const qPart = (await bPart.json()).id;
+  const addBundle = await req('POST', itemsUrl(qPart), { ip: '10.0.0.81', headers: jsonHeaders, body: { action: 'add', id: 'gbp-all', qty: 1 } });
+  check('edit: adding bundle to a card with a part rejected', addBundle.status === 400);
+  const bAll = await req('POST', '/api/admin/quotes', { ip: '10.0.0.81', headers: jsonHeaders, body: { first_name: 'ბანდლი2', items: [{ id: 'gbp-all', qty: 1 }] } });
+  const qAll = (await bAll.json()).id;
+  const addPart = await req('POST', itemsUrl(qAll), { ip: '10.0.0.81', headers: jsonHeaders, body: { action: 'add', id: 'gbp-fill', qty: 1 } });
+  check('edit: adding a part to a card with the bundle rejected', addPart.status === 400);
+  const listB = await req('GET', '/api/admin/quotes', { ip: '10.0.0.81', headers: auth });
+  const cardsB = (await listB.json()).quotes;
+  check('edit: rejected bundle adds leave cards unchanged', cardsB.find((q) => q.id === qPart).items.length === 1 && cardsB.find((q) => q.id === qAll).items.length === 1, JSON.stringify(cardsB.filter((q) => q.id === qPart || q.id === qAll)));
+
+  // Receipt reflects the edited items (added banner + m-posts, removed m-care).
+  const pageR = await req('GET', '/admin');
+  const htmlR = await pageR.text();
+  const scriptStartR = htmlR.indexOf('<script>');
+  const scriptEndR = htmlR.indexOf('</script>', scriptStartR);
+  const inlineR = scriptStartR >= 0 && scriptEndR > scriptStartR ? htmlR.slice(scriptStartR + 8, scriptEndR) : '';
+  function extractFnR(src, name) {
+    const start = src.indexOf('function ' + name + '(');
+    if (start < 0) return null;
+    let i = src.indexOf('{', start);
+    let depth = 0;
+    for (; i < src.length; i++) {
+      if (src[i] === '{') depth++;
+      else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(start, i + 1); }
+    }
+    return null;
+  }
+  const phoneLineR = (htmlR.match(/var RECEIPT_PHONE = '[^']+';/) || [null])[0];
+  const siteLineR = (htmlR.match(/var RECEIPT_SITE = '[^']+';/) || [null])[0];
+  const gbpPartsLineR = (htmlR.match(/var GBP_PARTS = \[[^\]]+\];/) || [null])[0];
+  const boxR = { innerHTML: '' };
+  const sandboxR = {
+    document: {
+      getElementById: (id) => (id === 'quote-list' ? boxR : { addEventListener() {} }),
+      querySelectorAll: () => [],
+      createElement: () => ({ style: {}, appendChild() {}, removeChild() {} }),
+      body: { appendChild() {}, removeChild() {} },
+    },
+    console,
+  };
+  vm.createContext(sandboxR);
+  const fnsR = ['escHtml', 'receiptDate', 'catalogEntry', 'receiptPct', 'receiptItemLine', 'bundleLines', 'receiptText', 'renderQuotes', 'addOptionsHtml'].map((n) => extractFnR(inlineR, n));
+  check('edit: receipt + render functions extractable', fnsR.every((f) => f !== null) && phoneLineR !== null && siteLineR !== null && gbpPartsLineR !== null);
+  if (fnsR.every((f) => f !== null) && phoneLineR !== null && siteLineR !== null && gbpPartsLineR !== null) {
+    vm.runInContext(phoneLineR + '\n' + siteLineR + '\n' + gbpPartsLineR + '\nvar quotesById = {};\nvar catalog = null;\n' + fnsR.join('\n'), sandboxR);
+    const catR = await req('GET', '/api/admin/catalog', { ip: '10.0.0.80', headers: auth });
+    const catRData = await catR.json();
+    vm.runInContext('catalog = ' + JSON.stringify(catRData.items) + ';', sandboxR);
+    const listR = await req('GET', '/api/admin/quotes', { ip: '10.0.0.80', headers: auth });
+    const editedR = (await listR.json()).quotes.find((q) => q.id === qid);
+    const receiptR = vm.runInContext('receiptText(' + JSON.stringify(editedR) + ')', sandboxR);
+    check('edit: receipt shows added banner with discount', receiptR.includes('ბანერი × 2 — 10₾ → 6₾ (ფასდაკლება: −4₾, −40%)'), JSON.stringify(receiptR));
+    check('edit: receipt shows added monthly item', receiptR.includes('Google პოსტები (4 ცალი) × 2 — 50₾/თვე'), JSON.stringify(receiptR));
+    check('edit: receipt drops removed item', !receiptR.includes('საიტის მოვლა'), JSON.stringify(receiptR));
+    check('edit: receipt totals match edited card', receiptR.includes('ჯამი: 146₾ ერთჯერადი + 50₾/თვე') && receiptR.includes('გადასახდელია: 146₾ ერთჯერადი + 50₾/თვე'), JSON.stringify(receiptR));
+    vm.runInContext('renderQuotes([' + JSON.stringify(editedR) + '])', sandboxR);
+    check('edit: rendered card has item delete + add row', boxR.innerHTML.includes('data-del-item="banner"') && boxR.innerHTML.includes('data-del-item="logo"') && boxR.innerHTML.includes('data-add-item="' + qid + '"') && boxR.innerHTML.includes('data-add-select') && boxR.innerHTML.includes('დამატება') && boxR.innerHTML.includes('<optgroup') && boxR.innerHTML.includes('ბანერი'), JSON.stringify(boxR.innerHTML.slice(0, 400)));
+  }
+
+  // Clean up: seeded discount + test cards.
+  await req('DELETE', '/api/admin/prices/banner', { ip: '10.0.0.80', headers: auth });
+  const delMain = await req('DELETE', '/api/admin/quotes/' + qid, { ip: '10.0.0.80', headers: auth });
+  check('edit: cleanup deletes main card', delMain.status === 200);
+  await req('DELETE', '/api/admin/quotes/' + qSingle, { ip: '10.0.0.81', headers: auth });
+  await req('DELETE', '/api/admin/quotes/' + qPart, { ip: '10.0.0.81', headers: auth });
+  await req('DELETE', '/api/admin/quotes/' + qAll, { ip: '10.0.0.81', headers: auth });
+  const listFinal = await req('GET', '/api/admin/quotes', { ip: '10.0.0.80', headers: auth });
+  const idsFinal = (await listFinal.json()).quotes.map((q) => q.id);
+  check('edit: all test cards gone after cleanup', !idsFinal.includes(qid) && !idsFinal.includes(qSingle) && !idsFinal.includes(qPart) && !idsFinal.includes(qAll), idsFinal.join(','));
 }
 
 // ---------- logout ----------

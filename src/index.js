@@ -862,6 +862,89 @@ async function handleQuoteDelete(env, request, id) {
   return json({ ok: true, id });
 }
 
+// POST /api/admin/quotes/:id/items — add one item to a saved quote card
+// or remove one from it. The item list is rebuilt through
+// buildQuoteItems, so pricing (effective price = sale price when a
+// discount is active), qty limits and the bundle-exclusivity rule are
+// exactly the same as on creation. Client-sent prices are ignored
+// completely; totals are recomputed server-side and persisted with the
+// items JSON. Removing the last item is rejected — the whole card is
+// deleted with the existing "წაშლა" button instead.
+async function handleQuoteItems(env, request, id) {
+  if (!originAllowed(request)) return error('არასწორი წყარო (Origin).', 403);
+  const session = await requireSession(env, request);
+  if (!session) return error('შესვლა საჭიროა.', 401);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return error('არასწორი მონაცემები.', 400);
+  }
+  const row = await env.STOCK_DB.prepare(
+    'SELECT id, first_name, last_name, phone, note, items, total_once, total_monthly, created_at FROM quotes WHERE id = ?',
+  ).bind(id).first();
+  if (!row) return error('ბარათი ვერ მოიძებნა.', 404);
+  let current = [];
+  try {
+    current = JSON.parse(row.items);
+    if (!Array.isArray(current)) current = [];
+  } catch {
+    current = [];
+  }
+  const action = body && body.action;
+  if (action !== 'add' && action !== 'remove') return error('არასწორი მოქმედება.', 400);
+  const itemId = body && body.id;
+  if (typeof itemId !== 'string' || !itemId) return error('არასწორი სერვისი ან პროდუქტი.', 400);
+  // Work with {id, qty} pairs only — names and prices are re-derived
+  // from the effective catalog below.
+  const pairs = current.map((it) => ({ id: it.id, qty: it.qty }));
+  if (action === 'add') {
+    if (!(await isPriceableId(env, itemId))) return error('არასწორი სერვისი ან პროდუქტი.', 400);
+    const qty = body && body.qty;
+    if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 1 || qty > 99) {
+      return error('რაოდენობა უნდა იყოს მთელი რიცხვი 1–99.', 400);
+    }
+    const existing = pairs.find((p) => p.id === itemId);
+    if (existing) {
+      if (existing.qty + qty > 99) return error('რაოდენობა 99-ზე მეტი ვერ იქნება.', 400);
+      existing.qty += qty;
+    } else {
+      pairs.push({ id: itemId, qty });
+    }
+  } else {
+    const idx = pairs.findIndex((p) => p.id === itemId);
+    if (idx === -1) return error('პუნქტი ბარათში ვერ მოიძებნა.', 400);
+    if (pairs.length === 1) return error('შეკვეთაში მინიმუმ ერთი პუნქტი უნდა დარჩეს.', 400);
+    pairs.splice(idx, 1);
+  }
+  // Bundle + parts can never coexist — same rule as on creation.
+  const ids = new Set(pairs.map((p) => p.id));
+  if (ids.has('gbp-all') && (ids.has('gbp-create') || ids.has('gbp-fill') || ids.has('gbp-verify'))) {
+    return error('„სამივე ერთად" და მისი ნაწილები ერთად ვერ დაემატება.', 400);
+  }
+  const effective = await effectiveCatalog(env);
+  const effMap = new Map(effective.map((c) => [c.id, c]));
+  const built = buildQuoteItems(pairs, effMap);
+  if (!built) return error('აირჩიეთ მინიმუმ ერთი პუნქტი სწორი რაოდენობითა და ფასით.', 400);
+  await env.STOCK_DB.prepare(
+    'UPDATE quotes SET items = ?, total_once = ?, total_monthly = ? WHERE id = ?',
+  ).bind(JSON.stringify(built.items), built.totalOnce, built.totalMonthly, id).run();
+  return json({
+    ok: true,
+    quote: {
+      id: row.id,
+      first_name: row.first_name,
+      last_name: row.last_name,
+      phone: row.phone,
+      note: row.note,
+      items: built.items,
+      total_once: built.totalOnce,
+      total_monthly: built.totalMonthly,
+      created_at: row.created_at,
+    },
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Price overrides (admin-editable service prices)                     */
 /* CATALOG holds the defaults; an override row wins. The shop fetches  */
@@ -1149,6 +1232,13 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
 .quote-total{font-weight:700;font-size:15px;margin-bottom:12px}
 .quote-date{color:var(--muted);font-size:12px;white-space:nowrap}
 .quote-actions{display:flex;gap:10px;flex-wrap:wrap}
+.quote-items li .it-right{display:flex;gap:8px;align-items:center}
+.it-del{flex:none;width:26px;height:26px;border:1px solid rgba(255,255,255,.25);background:transparent;color:var(--muted);border-radius:8px;font-size:16px;line-height:1;cursor:pointer;padding:0}
+.it-del:hover{color:#fff;border-color:#E5484D}
+.quote-add{display:flex;gap:8px;align-items:center;margin:0 0 12px}
+.quote-add select{flex:1;min-width:0;background:var(--bg);border:1px solid var(--border);border-radius:10px;color:var(--text);padding:10px 11px;font-size:15px;font-family:inherit}
+.quote-add input[type=number]{width:62px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:8px 6px;font-size:15px;text-align:center;-moz-appearance:textfield}
+.quote-add input[type=number]::-webkit-outer-spin-button,.quote-add input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
 .btn-danger{background:#E5484D;border-color:#E5484D;color:#fff}
 .price-group{margin-bottom:18px}
 .price-group h3{font-size:13px;margin:0 0 4px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
@@ -1547,6 +1637,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       catalog = data.items || [];
       catalogLoaded = true;
       renderCalcItems();
+      refreshQuoteAddSelects();
     }).catch(function () {
       document.getElementById('calc-items').innerHTML = '<p class="sub">ვერ ჩაიტვირთა.</p>';
     });
@@ -1674,22 +1765,70 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       quotesById[q.id] = q;
       var fullName = q.first_name + (q.last_name ? ' ' + q.last_name : '');
       var when = new Date(q.created_at).toLocaleString('ka-GE');
-      out += '<div class="card"><div class="quote-head"><h2>' + escHtml(fullName) + '</h2><span class="quote-date">' + when + '</span></div>';
+      out += '<div class="card" data-quote-id="' + q.id + '"><div class="quote-head"><h2>' + escHtml(fullName) + '</h2><span class="quote-date">' + when + '</span></div>';
       if (q.phone) out += '<p class="quote-meta"><a href="tel:' + escHtml(q.phone.replace(/[^+0-9]/g, '')) + '">' + escHtml(q.phone) + '</a></p>';
       if (q.note) out += '<p class="quote-note">' + escHtml(q.note) + '</p>';
       out += '<ul class="quote-items">';
       for (var j = 0; j < q.items.length; j++) {
         var it = q.items[j];
-        out += '<li><span>' + escHtml(it.name) + ' × ' + it.qty + '</span><span>' + (it.price * it.qty) + '₾' + (it.monthly ? '/თვე' : '') + '</span></li>';
+        out += '<li><span>' + escHtml(it.name) + ' × ' + it.qty + '</span><span class="it-right"><span>' + (it.price * it.qty) + '₾' + (it.monthly ? '/თვე' : '') + '</span><button class="it-del" type="button" data-del-item="' + it.id + '" aria-label="პუნქტის წაშლა">×</button></span></li>';
       }
       out += '</ul>';
       var totals = [];
       if (q.total_once > 0) totals.push('ერთჯერადი: ' + q.total_once + '₾');
       if (q.total_monthly > 0) totals.push('ყოველთვიური: ' + q.total_monthly + '₾/თვე');
       out += '<p class="quote-total">' + totals.join(' · ') + '</p>';
+      out += '<div class="quote-add"><select data-add-select aria-label="პუნქტის დამატება">' + addOptionsHtml() + '</select>' +
+        '<input type="number" inputmode="numeric" min="1" max="99" value="1" data-add-qty aria-label="რაოდენობა">' +
+        '<button class="btn btn-outline btn-sm" type="button" data-add-item="' + q.id + '">დამატება</button></div>' +
+        '<p class="err" data-quote-err hidden></p>';
       out += '<div class="quote-actions"><button class="btn btn-outline" type="button" data-copy-receipt="' + q.id + '">ქვითრის კოპირება</button><button class="btn btn-danger" type="button" data-del-quote="' + q.id + '">წაშლა</button></div></div>';
     }
     box.innerHTML = out;
+  }
+
+  /* Options for the add-item select on a quote card: every service and
+     product from the loaded effective catalog, grouped like the
+     calculator, each with its charged price (sale price when discounted).
+     Before the catalog loads, a disabled placeholder. */
+  function addOptionsHtml() {
+    if (!catalog || !catalog.length) return '<option value="" disabled>იტვირთება…</option>';
+    var groups = [];
+    var byGroup = {};
+    for (var i = 0; i < catalog.length; i++) {
+      var it = catalog[i];
+      if (!byGroup[it.group]) { byGroup[it.group] = []; groups.push(it.group); }
+      byGroup[it.group].push(it);
+    }
+    var out = '';
+    for (var gi = 0; gi < groups.length; gi++) {
+      out += '<optgroup label="' + escHtml(groups[gi]) + '">';
+      var items = byGroup[groups[gi]];
+      for (var ii = 0; ii < items.length; ii++) {
+        var item = items[ii];
+        var charge = (item.salePrice === null || item.salePrice === undefined) ? item.price : item.salePrice;
+        out += '<option value="' + item.id + '">' + escHtml(item.name) + ' — ' + charge + '₾' + (item.monthly ? '/თვე' : '') + '</option>';
+      }
+      out += '</optgroup>';
+    }
+    return out;
+  }
+
+  /* Fill the add-item selects on every quote card once the catalog has
+     loaded (renderQuotes may run first — both loads start together when
+     the calculator tab opens). Keeps the current selection when it
+     still exists. */
+  function refreshQuoteAddSelects() {
+    var sels = document.querySelectorAll('[data-add-select]');
+    for (var i = 0; i < sels.length; i++) {
+      var cur = sels[i].value;
+      sels[i].innerHTML = addOptionsHtml();
+      if (cur) {
+        for (var j = 0; j < sels[i].options.length; j++) {
+          if (sels[i].options[j].value === cur) { sels[i].value = cur; break; }
+        }
+      }
+    }
   }
 
   /* Receipt text for one saved quote card. Pure function of the quote
@@ -1921,11 +2060,62 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
     });
   });
 
+  /* Add or remove one item on a saved quote card. On success the list
+     reloads from the server, so items, totals and the receipt all come
+     from the updated card — the receipt builder reads quotesById, so it
+     reflects the edit with no extra work. Item removal has no confirm
+     dialog: it is reversible by re-adding the item. */
+  function showQuoteErr(card, msg) {
+    var errEl = card ? card.querySelector('[data-quote-err]') : null;
+    if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+  }
+
+  function editQuoteItems(btn, card, qid, body) {
+    var errEl = card ? card.querySelector('[data-quote-err]') : null;
+    if (errEl) errEl.hidden = true;
+    if (btn) btn.disabled = true;
+    fetch('/api/admin/quotes/' + qid + '/items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (res) {
+      if (!res.ok) return res.json().then(function (d) { throw new Error((d && d.error) || 'edit'); });
+      quotesLoaded = false;
+      loadQuotes();
+    }).catch(function (err) {
+      if (btn) btn.disabled = false;
+      if (errEl) { errEl.textContent = err && err.message && err.message !== 'edit' ? err.message : 'ვერ შეიცვალა. სცადეთ თავიდან.'; errEl.hidden = false; }
+    });
+  }
+
   document.getElementById('quote-list').addEventListener('click', function (e) {
     var copy = e.target.closest ? e.target.closest('[data-copy-receipt]') : null;
     if (copy) {
       var q = quotesById[copy.getAttribute('data-copy-receipt')];
       if (q) copyReceipt(copy, q);
+      return;
+    }
+    var delItem = e.target.closest ? e.target.closest('[data-del-item]') : null;
+    if (delItem) {
+      var card = delItem.closest ? delItem.closest('.card') : null;
+      var qid = card ? card.getAttribute('data-quote-id') : null;
+      var itemId = delItem.getAttribute('data-del-item');
+      if (qid && itemId) editQuoteItems(delItem, card, qid, { action: 'remove', id: itemId });
+      return;
+    }
+    var addBtn = e.target.closest ? e.target.closest('[data-add-item]') : null;
+    if (addBtn) {
+      var card2 = addBtn.closest ? addBtn.closest('.card') : null;
+      var qid2 = addBtn.getAttribute('data-add-item');
+      var row = addBtn.closest ? addBtn.closest('.quote-add') : null;
+      var sel = row ? row.querySelector('[data-add-select]') : null;
+      var qtyEl = row ? row.querySelector('[data-add-qty]') : null;
+      var selId = sel ? sel.value : '';
+      var qty = qtyEl ? parseInt(qtyEl.value, 10) : 1;
+      if (isNaN(qty) || qty < 1) qty = 1;
+      if (qty > 99) qty = 99;
+      if (!selId) { showQuoteErr(card2, 'აირჩიეთ პუნქტი.'); return; }
+      if (card2 && qid2) editQuoteItems(addBtn, card2, qid2, { action: 'add', id: selId, qty: qty });
       return;
     }
     var del = e.target.closest ? e.target.closest('[data-del-quote]') : null;
@@ -2233,6 +2423,14 @@ export default {
         return error('არასწორი ბარათი.', 400);
       }
       return handleQuoteDelete(env, request, id);
+    }
+    if (path.startsWith('/api/admin/quotes/') && path.endsWith('/items') && request.method === 'POST') {
+      const mid = path.slice('/api/admin/quotes/'.length, path.length - '/items'.length);
+      const id = parseInt(mid, 10);
+      if (!Number.isInteger(id) || id < 1 || String(id) !== mid) {
+        return error('არასწორი ბარათი.', 400);
+      }
+      return handleQuoteItems(env, request, id);
     }
     if (path === '/api/admin/prices' && request.method === 'GET') {
       return handleAdminPricesGet(env, request);
