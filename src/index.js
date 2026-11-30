@@ -862,14 +862,17 @@ async function handleQuoteDelete(env, request, id) {
   return json({ ok: true, id });
 }
 
-// POST /api/admin/quotes/:id/items — add one item to a saved quote card
-// or remove one from it. The item list is rebuilt through
-// buildQuoteItems, so pricing (effective price = sale price when a
-// discount is active), qty limits and the bundle-exclusivity rule are
-// exactly the same as on creation. Client-sent prices are ignored
-// completely; totals are recomputed server-side and persisted with the
-// items JSON. Removing the last item is rejected — the whole card is
-// deleted with the existing "წაშლა" button instead.
+// POST /api/admin/quotes/:id/items — add items to a saved quote card
+// or remove one from it. Add takes one item ({id, qty}) or a batch
+// from the add picker ({items: [{id, qty}, ...]}). A batch is validated
+// and merged as a whole: any bad entry rejects the entire batch and
+// nothing is added. The item list is rebuilt through buildQuoteItems,
+// so pricing (effective price = sale price when a discount is active),
+// qty limits and the bundle-exclusivity rule are exactly the same as
+// on creation. Client-sent prices are ignored completely; totals are
+// recomputed server-side and persisted with the items JSON. Removing
+// the last item is rejected — the whole card is deleted with the
+// existing "წაშლა" button instead.
 async function handleQuoteItems(env, request, id) {
   if (!originAllowed(request)) return error('არასწორი წყარო (Origin).', 403);
   const session = await requireSession(env, request);
@@ -893,25 +896,46 @@ async function handleQuoteItems(env, request, id) {
   }
   const action = body && body.action;
   if (action !== 'add' && action !== 'remove') return error('არასწორი მოქმედება.', 400);
-  const itemId = body && body.id;
-  if (typeof itemId !== 'string' || !itemId) return error('არასწორი სერვისი ან პროდუქტი.', 400);
   // Work with {id, qty} pairs only — names and prices are re-derived
   // from the effective catalog below.
   const pairs = current.map((it) => ({ id: it.id, qty: it.qty }));
   if (action === 'add') {
-    if (!(await isPriceableId(env, itemId))) return error('არასწორი სერვისი ან პროდუქტი.', 400);
-    const qty = body && body.qty;
-    if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 1 || qty > 99) {
-      return error('რაოდენობა უნდა იყოს მთელი რიცხვი 1–99.', 400);
-    }
-    const existing = pairs.find((p) => p.id === itemId);
-    if (existing) {
-      if (existing.qty + qty > 99) return error('რაოდენობა 99-ზე მეტი ვერ იქნება.', 400);
-      existing.qty += qty;
+    let adds = null;
+    if (Array.isArray(body && body.items)) {
+      if (!body.items.length) return error('აირჩიეთ მინიმუმ ერთი პუნქტი.', 400);
+      adds = [];
+      for (const raw of body.items) {
+        if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id) {
+          return error('არასწორი სერვისი ან პროდუქტი.', 400);
+        }
+        if (typeof raw.qty !== 'number' || !Number.isInteger(raw.qty) || raw.qty < 1 || raw.qty > 99) {
+          return error('რაოდენობა უნდა იყოს მთელი რიცხვი 1–99.', 400);
+        }
+        if (!(await isPriceableId(env, raw.id))) return error('არასწორი სერვისი ან პროდუქტი.', 400);
+        adds.push({ id: raw.id, qty: raw.qty });
+      }
+    } else if (body && typeof body.id === 'string' && body.id) {
+      if (!(await isPriceableId(env, body.id))) return error('არასწორი სერვისი ან პროდუქტი.', 400);
+      const qty = body.qty;
+      if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 1 || qty > 99) {
+        return error('რაოდენობა უნდა იყოს მთელი რიცხვი 1–99.', 400);
+      }
+      adds = [{ id: body.id, qty }];
     } else {
-      pairs.push({ id: itemId, qty });
+      return error('არასწორი სერვისი ან პროდუქტი.', 400);
+    }
+    for (const add of adds) {
+      const existing = pairs.find((p) => p.id === add.id);
+      if (existing) {
+        if (existing.qty + add.qty > 99) return error('რაოდენობა 99-ზე მეტი ვერ იქნება.', 400);
+        existing.qty += add.qty;
+      } else {
+        pairs.push({ id: add.id, qty: add.qty });
+      }
     }
   } else {
+    const itemId = body && body.id;
+    if (typeof itemId !== 'string' || !itemId) return error('არასწორი სერვისი ან პროდუქტი.', 400);
     const idx = pairs.findIndex((p) => p.id === itemId);
     if (idx === -1) return error('პუნქტი ბარათში ვერ მოიძებნა.', 400);
     if (pairs.length === 1) return error('შეკვეთაში მინიმუმ ერთი პუნქტი უნდა დარჩეს.', 400);
@@ -1236,9 +1260,11 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
 .it-del{flex:none;width:26px;height:26px;border:1px solid rgba(255,255,255,.25);background:transparent;color:var(--muted);border-radius:8px;font-size:16px;line-height:1;cursor:pointer;padding:0}
 .it-del:hover{color:#fff;border-color:#E5484D}
 .quote-add{display:flex;gap:8px;align-items:center;margin:0 0 12px}
-.quote-add select{flex:1;min-width:0;background:var(--bg);border:1px solid var(--border);border-radius:10px;color:var(--text);padding:10px 11px;font-size:15px;font-family:inherit}
-.quote-add input[type=number]{width:62px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:8px 6px;font-size:15px;text-align:center;-moz-appearance:textfield}
-.quote-add input[type=number]::-webkit-outer-spin-button,.quote-add input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+.quote-picker{margin:0 0 12px}
+.quote-picker-actions{display:flex;gap:10px;margin-top:12px}
+.calc-item .nm small.on-card{display:block;color:var(--muted);font-size:12px}
+.calc-item.dis{opacity:.55}
+.calc-item.dis input[type=checkbox]{cursor:not-allowed}
 .btn-danger{background:#E5484D;border-color:#E5484D;color:#fff}
 .price-group{margin-bottom:18px}
 .price-group h3{font-size:13px;margin:0 0 4px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
@@ -1637,10 +1663,26 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       catalog = data.items || [];
       catalogLoaded = true;
       renderCalcItems();
-      refreshQuoteAddSelects();
+      refreshQuotePickers();
     }).catch(function () {
       document.getElementById('calc-items').innerHTML = '<p class="sub">ვერ ჩაიტვირთა.</p>';
     });
+  }
+
+  /* Price text for one catalog item, exactly as the calculator shows
+     it: a discounted item shows the struck-through base price, the sale
+     price, and the computed % badge. Shared by the calculator list and
+     the quote-card add picker so the two look identical. Static price
+     text only — price editing lives in the Prices tab and the stock tab. */
+  function itemPriceHtml(item) {
+    var suffix = item.monthly ? '/თვე' : (item.editable ? '-დან' : '');
+    var hasDisc = item.salePrice !== null && item.salePrice !== undefined && item.price > 0 && item.salePrice < item.price;
+    if (hasDisc) {
+      var pct = item.discountPct;
+      if (pct === null || pct === undefined) pct = Math.round((item.price - item.salePrice) / item.price * 100);
+      return '<span class="pr"><s>' + item.price + '₾' + suffix + '</s> ' + item.salePrice + '₾' + suffix + ' <span class="disc ' + discClassFor(pct) + '">−' + pct + '%</span></span>';
+    }
+    return '<span class="pr">' + item.price + '₾' + suffix + '</span>';
   }
 
   function renderCalcItems() {
@@ -1658,19 +1700,7 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       var items = byGroup[groups[gi]];
       for (var ii = 0; ii < items.length; ii++) {
         var item = items[ii];
-        // Static price text only — price editing lives in the Prices tab
-        // and the stock tab. A discounted service shows the struck-through
-        // base price, the sale price, and the computed % label.
-        var suffix = item.monthly ? '/თვე' : (item.editable ? '-დან' : '');
-        var hasDisc = item.salePrice !== null && item.salePrice !== undefined && item.price > 0 && item.salePrice < item.price;
-        var priceHtml;
-        if (hasDisc) {
-          var pct = item.discountPct;
-          if (pct === null || pct === undefined) pct = Math.round((item.price - item.salePrice) / item.price * 100);
-          priceHtml = '<span class="pr"><s>' + item.price + '₾' + suffix + '</s> ' + item.salePrice + '₾' + suffix + ' <span class="disc ' + discClassFor(pct) + '">−' + pct + '%</span></span>';
-        } else {
-          priceHtml = '<span class="pr">' + item.price + '₾' + suffix + '</span>';
-        }
+        var priceHtml = itemPriceHtml(item);
         out += '<div class="calc-item" data-item="' + item.id + '">' +
           '<input type="checkbox" data-check="' + item.id + '" aria-label="' + escHtml(item.name) + '">' +
           '<span class="nm">' + escHtml(item.name) + '</span>' +
@@ -1778,21 +1808,45 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       if (q.total_once > 0) totals.push('ერთჯერადი: ' + q.total_once + '₾');
       if (q.total_monthly > 0) totals.push('ყოველთვიური: ' + q.total_monthly + '₾/თვე');
       out += '<p class="quote-total">' + totals.join(' · ') + '</p>';
-      out += '<div class="quote-add"><select data-add-select aria-label="პუნქტის დამატება">' + addOptionsHtml() + '</select>' +
-        '<input type="number" inputmode="numeric" min="1" max="99" value="1" data-add-qty aria-label="რაოდენობა">' +
-        '<button class="btn btn-outline btn-sm" type="button" data-add-item="' + q.id + '">დამატება</button></div>' +
+      out += '<div class="quote-add"><button class="btn btn-outline btn-sm" type="button" data-toggle-picker="' + q.id + '">+ დამატება</button></div>' +
+        '<div class="quote-picker" data-picker="' + q.id + '" hidden></div>' +
         '<p class="err" data-quote-err hidden></p>';
       out += '<div class="quote-actions"><button class="btn btn-outline" type="button" data-copy-receipt="' + q.id + '">ქვითრის კოპირება</button><button class="btn btn-danger" type="button" data-del-quote="' + q.id + '">წაშლა</button></div></div>';
     }
     box.innerHTML = out;
   }
 
-  /* Options for the add-item select on a quote card: every service and
-     product from the loaded effective catalog, grouped like the
-     calculator, each with its charged price (sale price when discounted).
-     Before the catalog loads, a disabled placeholder. */
-  function addOptionsHtml() {
-    if (!catalog || !catalog.length) return '<option value="" disabled>იტვირთება…</option>';
+  /* {id: qty} map of the items already on a quote card. */
+  function onCardMap(q) {
+    var map = {};
+    var items = (q && q.items) || [];
+    for (var i = 0; i < items.length; i++) map[items[i].id] = items[i].qty || 1;
+    return map;
+  }
+
+  /* A picker row is disabled from the start when the card already holds
+     the other side of the bundle: a card with "სამივე ერთად" cannot
+     gain a part, and a card with a part cannot gain the bundle. The
+     server rejects bundle+parts too — this is the UI side of the rule. */
+  function pickerCardDisabled(id, onCard) {
+    if (id === 'gbp-all') {
+      for (var i = 0; i < GBP_PARTS.length; i++) if (onCard[GBP_PARTS[i]]) return true;
+      return false;
+    }
+    if (GBP_PARTS.indexOf(id) !== -1) return !!onCard['gbp-all'];
+    return false;
+  }
+
+  /* The add picker for one quote card: the same grouped checkbox list
+     as the calculator form (same groups, same row markup, same price
+     text with strikethrough + discount badge), without qty inputs —
+     every checked item adds qty 1. Items already on the card stay
+     tickable and show "(ბარათზე ×N)": ticking one adds one more. The
+     picker is rendered lazily when opened; before the catalog loads it
+     shows a loading line and refreshQuotePickers fills it in. */
+  function quotePickerHtml(q) {
+    if (!catalog || !catalog.length) return '<p class="sub">იტვირთება…</p>';
+    var onCard = onCardMap(q);
     var groups = [];
     var byGroup = {};
     for (var i = 0; i < catalog.length; i++) {
@@ -1802,32 +1856,82 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
     }
     var out = '';
     for (var gi = 0; gi < groups.length; gi++) {
-      out += '<optgroup label="' + escHtml(groups[gi]) + '">';
+      out += '<div class="calc-group"><h3>' + escHtml(groups[gi]) + '</h3>';
       var items = byGroup[groups[gi]];
       for (var ii = 0; ii < items.length; ii++) {
         var item = items[ii];
-        var charge = (item.salePrice === null || item.salePrice === undefined) ? item.price : item.salePrice;
-        out += '<option value="' + item.id + '">' + escHtml(item.name) + ' — ' + charge + '₾' + (item.monthly ? '/თვე' : '') + '</option>';
+        var mark = onCard[item.id] ? ' <small class="on-card">(ბარათზე ×' + onCard[item.id] + ')</small>' : '';
+        var dis = pickerCardDisabled(item.id, onCard);
+        out += '<div class="calc-item' + (dis ? ' dis' : '') + '" data-pick-item="' + item.id + '">' +
+          '<input type="checkbox" data-pick="' + item.id + '"' + (dis ? ' disabled' : '') + ' aria-label="' + escHtml(item.name) + '">' +
+          '<span class="nm">' + escHtml(item.name) + mark + '</span>' +
+          '<span class="calc-ctl">' + itemPriceHtml(item) + '</span></div>';
       }
-      out += '</optgroup>';
+      out += '</div>';
     }
+    out += '<div class="quote-picker-actions"><button class="btn btn-sm" type="button" data-picker-add="' + q.id + '">დამატება</button>' +
+      '<button class="btn btn-outline btn-sm" type="button" data-picker-cancel="' + q.id + '">გაუქმება</button></div>';
     return out;
   }
 
-  /* Fill the add-item selects on every quote card once the catalog has
-     loaded (renderQuotes may run first — both loads start together when
-     the calculator tab opens). Keeps the current selection when it
-     still exists. */
-  function refreshQuoteAddSelects() {
-    var sels = document.querySelectorAll('[data-add-select]');
-    for (var i = 0; i < sels.length; i++) {
-      var cur = sels[i].value;
-      sels[i].innerHTML = addOptionsHtml();
-      if (cur) {
-        for (var j = 0; j < sels[i].options.length; j++) {
-          if (sels[i].options[j].value === cur) { sels[i].value = cur; break; }
+  /* Bundle exclusivity inside one open picker: ticking the bundle
+     disables (and unticks) its 3 parts, ticking a part disables the
+     bundle — the same rule as the calculator, plus the card's own items
+     (a disabled row is never re-enabled while the card holds the other
+     side). Rows carry the .dis class so disabled ones look dimmed. */
+  function enforcePickerBundle(picker, onCard) {
+    var boxes = {};
+    var all = picker.querySelectorAll('[data-pick]');
+    for (var i = 0; i < all.length; i++) boxes[all[i].getAttribute('data-pick')] = all[i];
+    var bundleBox = boxes['gbp-all'];
+    var bundleChecked = bundleBox && bundleBox.checked;
+    var partChecked = false;
+    for (var j = 0; j < GBP_PARTS.length; j++) {
+      var pb = boxes[GBP_PARTS[j]];
+      if (pb && pb.checked) partChecked = true;
+    }
+    function setRow(id, disabled, uncheck) {
+      var cb = boxes[id];
+      if (!cb) return;
+      if (uncheck && cb.checked) {
+        cb.checked = false;
+        var r = cb.closest('.calc-item');
+        if (r) r.classList.remove('on');
+      }
+      cb.disabled = disabled;
+      var row = cb.closest('.calc-item');
+      if (row) { if (disabled) row.classList.add('dis'); else row.classList.remove('dis'); }
+    }
+    for (var k = 0; k < GBP_PARTS.length; k++) {
+      setRow(GBP_PARTS[k], bundleChecked || pickerCardDisabled(GBP_PARTS[k], onCard), bundleChecked);
+    }
+    setRow('gbp-all', partChecked || pickerCardDisabled('gbp-all', onCard), partChecked);
+  }
+
+  /* Fill every open picker once the catalog has loaded (renderQuotes
+     may run first — both loads start together when the calculator tab
+     opens). Checked rows are kept when they still exist. */
+  function refreshQuotePickers() {
+    var pickers = document.querySelectorAll('[data-picker]');
+    for (var i = 0; i < pickers.length; i++) {
+      var pk = pickers[i];
+      if (pk.hidden) continue;
+      var q = quotesById[pk.getAttribute('data-picker')];
+      if (!q) continue;
+      var checked = [];
+      var cbs = pk.querySelectorAll('[data-pick]');
+      for (var j = 0; j < cbs.length; j++) if (cbs[j].checked) checked.push(cbs[j].getAttribute('data-pick'));
+      pk.innerHTML = quotePickerHtml(q);
+      var onCard = onCardMap(q);
+      for (var k = 0; k < checked.length; k++) {
+        var cb = pk.querySelector('[data-pick="' + checked[k] + '"]');
+        if (cb && !cb.disabled) {
+          cb.checked = true;
+          var r = cb.closest('.calc-item');
+          if (r) r.classList.add('on');
         }
       }
+      enforcePickerBundle(pk, onCard);
     }
   }
 
@@ -2060,11 +2164,12 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
     });
   });
 
-  /* Add or remove one item on a saved quote card. On success the list
-     reloads from the server, so items, totals and the receipt all come
-     from the updated card — the receipt builder reads quotesById, so it
-     reflects the edit with no extra work. Item removal has no confirm
-     dialog: it is reversible by re-adding the item. */
+  /* Add items to a saved quote card (one item or a picker batch) or
+     remove one item from it. On success the list reloads from the
+     server, so items, totals and the receipt all come from the updated
+     card — the receipt builder reads quotesById, so it reflects the
+     edit with no extra work. Item removal has no confirm dialog: it is
+     reversible by re-adding the item. */
   function showQuoteErr(card, msg) {
     var errEl = card ? card.querySelector('[data-quote-err]') : null;
     if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
@@ -2103,20 +2208,66 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       if (qid && itemId) editQuoteItems(delItem, card, qid, { action: 'remove', id: itemId });
       return;
     }
-    var addBtn = e.target.closest ? e.target.closest('[data-add-item]') : null;
-    if (addBtn) {
-      var card2 = addBtn.closest ? addBtn.closest('.card') : null;
-      var qid2 = addBtn.getAttribute('data-add-item');
-      var row = addBtn.closest ? addBtn.closest('.quote-add') : null;
-      var sel = row ? row.querySelector('[data-add-select]') : null;
-      var qtyEl = row ? row.querySelector('[data-add-qty]') : null;
-      var selId = sel ? sel.value : '';
-      var qty = qtyEl ? parseInt(qtyEl.value, 10) : 1;
-      if (isNaN(qty) || qty < 1) qty = 1;
-      if (qty > 99) qty = 99;
-      if (!selId) { showQuoteErr(card2, 'აირჩიეთ პუნქტი.'); return; }
-      if (card2 && qid2) editQuoteItems(addBtn, card2, qid2, { action: 'add', id: selId, qty: qty });
+    var toggle = e.target.closest ? e.target.closest('[data-toggle-picker]') : null;
+    if (toggle) {
+      var cardT = toggle.closest ? toggle.closest('.card') : null;
+      var qidT = toggle.getAttribute('data-toggle-picker');
+      var pkT = cardT ? cardT.querySelector('[data-picker]') : null;
+      var qT = qidT ? quotesById[qidT] : null;
+      if (pkT) {
+        if (pkT.hidden) {
+          if (qT) pkT.innerHTML = quotePickerHtml(qT);
+          pkT.hidden = false;
+          toggle.textContent = '− დამატება';
+          if (qT) enforcePickerBundle(pkT, onCardMap(qT));
+        } else {
+          pkT.hidden = true;
+          pkT.innerHTML = '';
+          toggle.textContent = '+ დამატება';
+        }
+      }
       return;
+    }
+    var pickAdd = e.target.closest ? e.target.closest('[data-picker-add]') : null;
+    if (pickAdd) {
+      var cardP = pickAdd.closest ? pickAdd.closest('.card') : null;
+      var qidP = pickAdd.getAttribute('data-picker-add');
+      var pkP = cardP ? cardP.querySelector('[data-picker]') : null;
+      var items = [];
+      if (pkP) {
+        var cbsP = pkP.querySelectorAll('[data-pick]');
+        for (var i = 0; i < cbsP.length; i++) {
+          if (cbsP[i].checked && !cbsP[i].disabled) items.push({ id: cbsP[i].getAttribute('data-pick'), qty: 1 });
+        }
+      }
+      if (!items.length) { showQuoteErr(cardP, 'აირჩიეთ მინიმუმ ერთი პუნქტი.'); return; }
+      if (cardP && qidP) editQuoteItems(pickAdd, cardP, qidP, { action: 'add', items: items });
+      return;
+    }
+    var pickCancel = e.target.closest ? e.target.closest('[data-picker-cancel]') : null;
+    if (pickCancel) {
+      var cardC = pickCancel.closest ? pickCancel.closest('.card') : null;
+      var pkC = cardC ? cardC.querySelector('[data-picker]') : null;
+      var togC = cardC ? cardC.querySelector('[data-toggle-picker]') : null;
+      if (pkC) { pkC.hidden = true; pkC.innerHTML = ''; }
+      if (togC) togC.textContent = '+ დამატება';
+      return;
+    }
+    if (e.target.tagName !== 'INPUT') {
+      var pickRow = e.target.closest ? e.target.closest('[data-pick-item]') : null;
+      if (pickRow) {
+        var pcb = pickRow.querySelector('[data-pick]');
+        if (pcb && !pcb.disabled) {
+          pcb.checked = !pcb.checked;
+          if (pcb.checked) pickRow.classList.add('on'); else pickRow.classList.remove('on');
+          var pkR = pickRow.closest ? pickRow.closest('[data-picker]') : null;
+          if (pkR) {
+            var qR = quotesById[pkR.getAttribute('data-picker')];
+            if (qR) enforcePickerBundle(pkR, onCardMap(qR));
+          }
+        }
+        return;
+      }
     }
     var del = e.target.closest ? e.target.closest('[data-del-quote]') : null;
     if (!del) return;
@@ -2127,6 +2278,20 @@ label.fl{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
       quotesLoaded = false;
       loadQuotes();
     }).catch(function () {});
+  });
+
+  /* Direct checkbox clicks in an open picker: highlight the row and
+     enforce the bundle rule (row clicks go through the handler above). */
+  document.getElementById('quote-list').addEventListener('change', function (e) {
+    var cb = e.target.closest ? e.target.closest('[data-pick]') : null;
+    if (!cb) return;
+    var row = cb.closest('.calc-item');
+    if (row) { if (cb.checked) row.classList.add('on'); else row.classList.remove('on'); }
+    var pk = cb.closest ? cb.closest('[data-picker]') : null;
+    if (pk) {
+      var q = quotesById[pk.getAttribute('data-picker')];
+      if (q) enforcePickerBundle(pk, onCardMap(q));
+    }
   });
 
   /* Prices tab: edit service prices; the shop picks them up via /api/prices. */

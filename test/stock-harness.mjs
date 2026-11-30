@@ -878,7 +878,7 @@ let cookie = null;
     console,
   };
   vm.createContext(sandbox);
-  const fns = ['escHtml', 'receiptDate', 'catalogEntry', 'receiptPct', 'receiptItemLine', 'bundleLines', 'receiptText', 'renderQuotes', 'addOptionsHtml'].map((n) => extractFn(inlineScript, n));
+  const fns = ['escHtml', 'receiptDate', 'catalogEntry', 'receiptPct', 'receiptItemLine', 'bundleLines', 'receiptText', 'renderQuotes'].map((n) => extractFn(inlineScript, n));
   check('receipt: functions extractable from admin page', fns.every((f) => f !== null) && phoneLine !== null && siteLine !== null && gbpPartsLine !== null);
   if (fns.every((f) => f !== null) && phoneLine !== null && siteLine !== null && gbpPartsLine !== null) {
     vm.runInContext(phoneLine + '\n' + siteLine + '\n' + gbpPartsLine + '\nvar quotesById = {};\nvar catalog = null;\n' + fns.join('\n'), sandbox);
@@ -1021,8 +1021,8 @@ let cookie = null;
   const page0 = await req('GET', '/admin');
   const html0 = await page0.text();
   check('edit: card has item delete buttons', html0.includes('data-del-item') && html0.includes('class="it-del"') && html0.includes('პუნქტის წაშლა'));
-  check('edit: card has add-item row', html0.includes('data-add-item') && html0.includes('data-add-select') && html0.includes('data-add-qty') && html0.includes('დამატება') && html0.includes('quote-add'));
-  check('edit: add-select refresh wiring present', html0.includes('refreshQuoteAddSelects') && html0.includes('addOptionsHtml') && html0.includes('optgroup'));
+  check('edit: card has add picker toggle', html0.includes('data-toggle-picker') && html0.includes('data-picker') && html0.includes('+ დამატება') && html0.includes('quote-picker') && html0.includes('quote-add') && !html0.includes('data-add-select') && !html0.includes('addOptionsHtml'));
+  check('edit: picker wiring present', html0.includes('refreshQuotePickers') && html0.includes('quotePickerHtml') && html0.includes('data-pick') && html0.includes('enforcePickerBundle') && html0.includes('data-picker-add') && html0.includes('data-picker-cancel'));
 
   const mk = await req('POST', '/api/admin/quotes', { ip: '10.0.0.80', headers: jsonHeaders, body: { first_name: 'რედაქტირება', items: [{ id: 'logo', qty: 1 }, { id: 'm-care', qty: 1 }] } });
   const mkData = await mk.json();
@@ -1150,7 +1150,7 @@ let cookie = null;
     console,
   };
   vm.createContext(sandboxR);
-  const fnsR = ['escHtml', 'receiptDate', 'catalogEntry', 'receiptPct', 'receiptItemLine', 'bundleLines', 'receiptText', 'renderQuotes', 'addOptionsHtml'].map((n) => extractFnR(inlineR, n));
+  const fnsR = ['escHtml', 'receiptDate', 'catalogEntry', 'receiptPct', 'receiptItemLine', 'bundleLines', 'receiptText', 'renderQuotes', 'quotePickerHtml', 'itemPriceHtml', 'onCardMap', 'pickerCardDisabled', 'enforcePickerBundle', 'discClassFor'].map((n) => extractFnR(inlineR, n));
   check('edit: receipt + render functions extractable', fnsR.every((f) => f !== null) && phoneLineR !== null && siteLineR !== null && gbpPartsLineR !== null);
   if (fnsR.every((f) => f !== null) && phoneLineR !== null && siteLineR !== null && gbpPartsLineR !== null) {
     vm.runInContext(phoneLineR + '\n' + siteLineR + '\n' + gbpPartsLineR + '\nvar quotesById = {};\nvar catalog = null;\n' + fnsR.join('\n'), sandboxR);
@@ -1165,19 +1165,105 @@ let cookie = null;
     check('edit: receipt drops removed item', !receiptR.includes('საიტის მოვლა'), JSON.stringify(receiptR));
     check('edit: receipt totals match edited card', receiptR.includes('ჯამი: 146₾ ერთჯერადი + 50₾/თვე') && receiptR.includes('გადასახდელია: 146₾ ერთჯერადი + 50₾/თვე'), JSON.stringify(receiptR));
     vm.runInContext('renderQuotes([' + JSON.stringify(editedR) + '])', sandboxR);
-    check('edit: rendered card has item delete + add row', boxR.innerHTML.includes('data-del-item="banner"') && boxR.innerHTML.includes('data-del-item="logo"') && boxR.innerHTML.includes('data-add-item="' + qid + '"') && boxR.innerHTML.includes('data-add-select') && boxR.innerHTML.includes('დამატება') && boxR.innerHTML.includes('<optgroup') && boxR.innerHTML.includes('ბანერი'), JSON.stringify(boxR.innerHTML.slice(0, 400)));
+    check('edit: rendered card has item delete + picker toggle', boxR.innerHTML.includes('data-del-item="banner"') && boxR.innerHTML.includes('data-del-item="logo"') && boxR.innerHTML.includes('data-toggle-picker="' + qid + '"') && boxR.innerHTML.includes('data-picker="' + qid + '"') && boxR.innerHTML.includes('+ დამატება') && !boxR.innerHTML.includes('data-add-select') && !boxR.innerHTML.includes('<optgroup'), JSON.stringify(boxR.innerHTML.slice(0, 400)));
   }
+
+  // ---------- batch add (picker submit): one request, all-or-nothing ----------
+  const mkB = await req('POST', '/api/admin/quotes', { ip: '10.0.0.82', headers: jsonHeaders, body: { first_name: 'ბატჩი', items: [{ id: 'logo', qty: 1 }] } });
+  const qBatch = (await mkB.json()).id;
+  const b1 = await req('POST', itemsUrl(qBatch), { ip: '10.0.0.82', headers: jsonHeaders, body: { action: 'add', items: [{ id: 'banner', qty: 2 }, { id: 'm-posts', qty: 1 }] } });
+  const b1Data = await b1.json();
+  check('edit: batch add two items (once 16, monthly 25, banner at sale 3)', b1.status === 200 && b1Data.quote.total_once === 16 && b1Data.quote.total_monthly === 25 && b1Data.quote.items.length === 3 && b1Data.quote.items.find((i) => i.id === 'banner').price === 3, JSON.stringify(b1Data));
+  const b2 = await req('POST', itemsUrl(qBatch), { ip: '10.0.0.82', headers: jsonHeaders, body: { action: 'add', items: [{ id: 'logo', qty: 1 }, { id: 'banner', qty: 1 }] } });
+  const b2Data = await b2.json();
+  check('edit: batch add merges existing lines (logo x2, banner x3, once 29)', b2.status === 200 && b2Data.quote.items.find((i) => i.id === 'logo').qty === 2 && b2Data.quote.items.find((i) => i.id === 'banner').qty === 3 && b2Data.quote.items.length === 3 && b2Data.quote.total_once === 29, JSON.stringify(b2Data));
+  const bPart2 = await req('POST', '/api/admin/quotes', { ip: '10.0.0.82', headers: jsonHeaders, body: { first_name: 'ბატჩ-ბანდლი', items: [{ id: 'gbp-create', qty: 1 }] } });
+  const qBPart = (await bPart2.json()).id;
+  const bBad = await req('POST', itemsUrl(qBPart), { ip: '10.0.0.82', headers: jsonHeaders, body: { action: 'add', items: [{ id: 'gbp-all', qty: 1 }, { id: 'logo', qty: 1 }] } });
+  check('edit: batch with bundle conflict rejected', bBad.status === 400);
+  const listB2 = await req('GET', '/api/admin/quotes', { ip: '10.0.0.82', headers: auth });
+  const cardB2 = (await listB2.json()).quotes.find((q) => q.id === qBPart);
+  check('edit: rejected batch adds nothing (card unchanged)', cardB2 && cardB2.items.length === 1 && !cardB2.items.some((i) => i.id === 'logo'), JSON.stringify(cardB2));
+  const bBadItem = await req('POST', itemsUrl(qBatch), { ip: '10.0.0.82', headers: jsonHeaders, body: { action: 'add', items: [{ id: 'logo', qty: 1 }, { id: 'nope', qty: 1 }] } });
+  check('edit: batch with invalid item rejected', bBadItem.status === 400);
+  const bEmpty = await req('POST', itemsUrl(qBatch), { ip: '10.0.0.82', headers: jsonHeaders, body: { action: 'add', items: [] } });
+  check('edit: batch with empty items rejected', bEmpty.status === 400);
+  const bBadQty = await req('POST', itemsUrl(qBatch), { ip: '10.0.0.82', headers: jsonHeaders, body: { action: 'add', items: [{ id: 'logo', qty: 0 }] } });
+  check('edit: batch with qty 0 rejected', bBadQty.status === 400);
+  const bNoAuth = await req('POST', itemsUrl(qBatch), { ip: '10.0.0.82', headers: { 'Content-Type': 'application/json' }, body: { action: 'add', items: [{ id: 'logo', qty: 1 }] } });
+  check('edit: batch rejects unauthenticated', bNoAuth.status === 401);
+  const bCross = await req('POST', itemsUrl(qBatch), { ip: '10.0.0.82', headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example', ...auth }, body: { action: 'add', items: [{ id: 'logo', qty: 1 }] } });
+  check('edit: batch rejects cross-site Origin', bCross.status === 403);
+  const listBatch = await req('GET', '/api/admin/quotes', { ip: '10.0.0.82', headers: auth });
+  const batchCard = (await listBatch.json()).quotes.find((q) => q.id === qBatch);
+  check('edit: rejected batches leave batch card unchanged', batchCard && batchCard.total_once === 29 && batchCard.total_monthly === 25 && batchCard.items.length === 3, JSON.stringify(batchCard));
+
+  // ---------- picker markup + bundle logic (vm-extracted functions) ----------
+  // Seed GBP discounts so the picker rows show base → sale + badge.
+  for (const seed of [{ id: 'gbp-create', price: 15, sale_price: 9 }, { id: 'gbp-fill', price: 30, sale_price: 19 }, { id: 'gbp-verify', price: 50, sale_price: 29 }, { id: 'gbp-all', price: 95, sale_price: 49 }]) {
+    const s = await req('POST', '/api/admin/prices', { ip: '10.0.0.82', headers: jsonHeaders, body: seed });
+    check('edit: picker discount seeded for ' + seed.id, s.status === 200);
+  }
+  const catP = await req('GET', '/api/admin/catalog', { ip: '10.0.0.82', headers: auth });
+  const catPData = await catP.json();
+  vm.runInContext('catalog = ' + JSON.stringify(catPData.items) + ';', sandboxR);
+  const pickQuote = { id: qBatch, first_name: 'ბატჩი', last_name: '', phone: '', note: '', items: [{ id: 'logo', name: 'ლოგო', qty: 2, price: 10, monthly: false }, { id: 'banner', name: 'ბანერი', qty: 3, price: 3, monthly: false }, { id: 'm-posts', name: 'Google პოსტები (4 ცალი)', qty: 1, price: 25, monthly: true }], total_once: 29, total_monthly: 25, created_at: Date.now() };
+  const pickHtml = vm.runInContext('quotePickerHtml(' + JSON.stringify(pickQuote) + ')', sandboxR);
+  check('edit: picker groups like calculator', pickHtml.includes('<div class="calc-group"><h3>Google Business პროფილი</h3>') && pickHtml.includes('<div class="calc-group"><h3>სოციალური ქსელები</h3>') && pickHtml.includes('<div class="calc-group"><h3>ვებსაიტები</h3>'), JSON.stringify(pickHtml.slice(0, 300)));
+  check('edit: picker rows are checkboxes with base struck + sale + badge', pickHtml.includes('data-pick="gbp-create"') && pickHtml.includes('<s>15₾</s> 9₾') && pickHtml.includes('<span class="disc disc-yellow">−40%</span>') && pickHtml.includes('data-pick="gbp-all"') && pickHtml.includes('<s>95₾</s> 49₾') && pickHtml.includes('−48%'), JSON.stringify(pickHtml.slice(0, 600)));
+  check('edit: picker marks items already on card', pickHtml.includes('(ბარათზე ×2)') && pickHtml.includes('(ბარათზე ×3)') && pickHtml.includes('data-pick="logo"') && !pickHtml.includes('data-pick="logo" disabled'), JSON.stringify(pickHtml.slice(0, 1200)));
+  check('edit: picker has submit + cancel', pickHtml.includes('data-picker-add="' + qBatch + '"') && pickHtml.includes('data-picker-cancel="' + qBatch + '"') && pickHtml.includes('>დამატება<') && pickHtml.includes('>გაუქმება<'), JSON.stringify(pickHtml.slice(-300)));
+  const pickBundle = { ...pickQuote, items: [{ id: 'gbp-all', name: 'სამივე ერთად', qty: 1, price: 49, monthly: false }] };
+  const pickBundleHtml = vm.runInContext('quotePickerHtml(' + JSON.stringify(pickBundle) + ')', sandboxR);
+  check('edit: picker disables parts when card has bundle', pickBundleHtml.includes('data-pick="gbp-create" disabled') && pickBundleHtml.includes('data-pick="gbp-fill" disabled') && pickBundleHtml.includes('data-pick="gbp-verify" disabled') && !pickBundleHtml.includes('data-pick="gbp-all" disabled'));
+  const pickPart = { ...pickQuote, items: [{ id: 'gbp-create', name: 'პროფილის შექმნა', qty: 1, price: 9, monthly: false }] };
+  const pickPartHtml = vm.runInContext('quotePickerHtml(' + JSON.stringify(pickPart) + ')', sandboxR);
+  check('edit: picker disables bundle when card has a part', pickPartHtml.includes('data-pick="gbp-all" disabled') && !pickPartHtml.includes('data-pick="gbp-create" disabled'));
+  const pickNoCat = vm.runInContext('catalog = null; quotePickerHtml(' + JSON.stringify(pickQuote) + ')', sandboxR);
+  check('edit: picker shows loading line without catalog', pickNoCat.includes('იტვირთება'));
+  vm.runInContext('catalog = ' + JSON.stringify(catPData.items) + ';', sandboxR);
+
+  // enforcePickerBundle against a fake picker element (no real DOM).
+  function fakePicker(states) {
+    const boxes = Object.keys(states).map((id) => {
+      const row = { classList: { add() {}, remove() {} } };
+      return {
+        checked: states[id].checked, disabled: !!states[id].disabled,
+        getAttribute: (a) => (a === 'data-pick' ? id : null),
+        closest: () => row,
+      };
+    });
+    return { querySelectorAll: () => boxes, _boxes: boxes };
+  }
+  sandboxR.fakePicker = fakePicker;
+  const fp1 = vm.runInContext('var p1 = fakePicker({"gbp-all": {checked: true}, "gbp-create": {checked: false}, "gbp-fill": {checked: false}, "gbp-verify": {checked: false}, "logo": {checked: false}}); enforcePickerBundle(p1, {}); p1._boxes.map(function (b) { return b.getAttribute("data-pick") + ":" + (b.disabled ? "dis" : "en"); }).join(",")', sandboxR);
+  check('edit: picker bundle tick disables parts', fp1 === 'gbp-all:en,gbp-create:dis,gbp-fill:dis,gbp-verify:dis,logo:en', fp1);
+  const fp2 = vm.runInContext('var p2 = fakePicker({"gbp-all": {checked: false}, "gbp-create": {checked: true}, "gbp-fill": {checked: false}, "gbp-verify": {checked: false}}); enforcePickerBundle(p2, {}); p2._boxes.map(function (b) { return b.getAttribute("data-pick") + ":" + (b.disabled ? "dis" : "en"); }).join(",")', sandboxR);
+  check('edit: picker part tick disables bundle', fp2 === 'gbp-all:dis,gbp-create:en,gbp-fill:en,gbp-verify:en', fp2);
+  const fp3 = vm.runInContext('var p3 = fakePicker({"gbp-all": {checked: false}, "gbp-create": {checked: false}, "gbp-fill": {checked: false}, "gbp-verify": {checked: false}}); enforcePickerBundle(p3, {"gbp-all": 1}); p3._boxes.map(function (b) { return b.getAttribute("data-pick") + ":" + (b.disabled ? "dis" : "en"); }).join(",")', sandboxR);
+  check('edit: picker card bundle keeps parts disabled', fp3 === 'gbp-all:en,gbp-create:dis,gbp-fill:dis,gbp-verify:dis', fp3);
+  const fp4 = vm.runInContext('var p4 = fakePicker({"gbp-all": {checked: false}, "gbp-create": {checked: false}}); enforcePickerBundle(p4, {}); p4._boxes.map(function (b) { return b.getAttribute("data-pick") + ":" + (b.disabled ? "dis" : "en"); }).join(",")', sandboxR);
+  check('edit: picker nothing checked leaves all enabled', fp4 === 'gbp-all:en,gbp-create:en', fp4);
+  const fp5 = vm.runInContext('var p5 = fakePicker({"gbp-all": {checked: true}, "gbp-create": {checked: false}}); enforcePickerBundle(p5, {}); p5._boxes[0].checked = false; enforcePickerBundle(p5, {}); p5._boxes.map(function (b) { return b.getAttribute("data-pick") + ":" + (b.disabled ? "dis" : "en"); }).join(",")', sandboxR);
+  check('edit: picker unchecking bundle re-enables parts', fp5 === 'gbp-all:en,gbp-create:en', fp5);
+
+  // Receipt reflects the batch-added items.
+  const batchReceipt = vm.runInContext('receiptText(' + JSON.stringify(batchCard) + ')', sandboxR);
+  check('edit: receipt reflects batch-added items', batchReceipt.includes('ბანერი × 3 — 15₾ → 9₾ (ფასდაკლება: −6₾, −40%)') && batchReceipt.includes('Google პოსტები (4 ცალი) × 1 — 25₾/თვე') && batchReceipt.includes('ლოგო × 2 — 20₾') && batchReceipt.includes('ჯამი: 29₾ ერთჯერადი + 25₾/თვე'), JSON.stringify(batchReceipt));
 
   // Clean up: seeded discount + test cards.
   await req('DELETE', '/api/admin/prices/banner', { ip: '10.0.0.80', headers: auth });
+  for (const s of ['gbp-create', 'gbp-fill', 'gbp-verify', 'gbp-all']) await req('DELETE', '/api/admin/prices/' + s, { ip: '10.0.0.82', headers: auth });
   const delMain = await req('DELETE', '/api/admin/quotes/' + qid, { ip: '10.0.0.80', headers: auth });
   check('edit: cleanup deletes main card', delMain.status === 200);
   await req('DELETE', '/api/admin/quotes/' + qSingle, { ip: '10.0.0.81', headers: auth });
   await req('DELETE', '/api/admin/quotes/' + qPart, { ip: '10.0.0.81', headers: auth });
   await req('DELETE', '/api/admin/quotes/' + qAll, { ip: '10.0.0.81', headers: auth });
+  await req('DELETE', '/api/admin/quotes/' + qBatch, { ip: '10.0.0.82', headers: auth });
+  await req('DELETE', '/api/admin/quotes/' + qBPart, { ip: '10.0.0.82', headers: auth });
   const listFinal = await req('GET', '/api/admin/quotes', { ip: '10.0.0.80', headers: auth });
   const idsFinal = (await listFinal.json()).quotes.map((q) => q.id);
-  check('edit: all test cards gone after cleanup', !idsFinal.includes(qid) && !idsFinal.includes(qSingle) && !idsFinal.includes(qPart) && !idsFinal.includes(qAll), idsFinal.join(','));
+  check('edit: all test cards gone after cleanup', !idsFinal.includes(qid) && !idsFinal.includes(qSingle) && !idsFinal.includes(qPart) && !idsFinal.includes(qAll) && !idsFinal.includes(qBatch) && !idsFinal.includes(qBPart), idsFinal.join(','));
 }
 
 // ---------- logout ----------
